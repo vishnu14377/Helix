@@ -1,50 +1,181 @@
 import { useState } from "react";
 import axios from "axios";
-import { Search, BookOpen, ExternalLink, Loader2, Users, Calendar } from "lucide-react";
+import { Search, BookOpen, ExternalLink, Loader2, Users, Calendar, Cpu, ChevronDown, ChevronUp } from "lucide-react";
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
-const ArticleCard = ({ article, index }) => (
-  <div className="clinical-card p-5 animate-fade-in-up" style={{ animationDelay: `${index * 40}ms` }} data-testid={`article-${article.pmid}`}>
-    <div className="flex items-start justify-between gap-3">
-      <div className="flex-1">
-        <div className="flex items-center gap-2 mb-2">
-          <span className="mono-label text-teal-600">PMID {article.pmid}</span>
-          {article.pub_date && (
-            <span className="flex items-center gap-1 text-xs text-slate-400">
-              <Calendar size={10} /> {article.pub_date}
-            </span>
+const BERTArticleResult = ({ result }) => {
+  if (!result) return null;
+  return (
+    <div className="mt-3 pt-3 border-t border-slate-100 animate-fade-in-up" data-testid="bert-article-result">
+      <div className="flex items-center gap-2 mb-2">
+        <Cpu size={12} className="text-blue-600" />
+        <span className="mono-label" style={{ color: "#1D4ED8" }}>PubMed BERT Analysis</span>
+        <span className="transformer-badge transformer-active" style={{ fontSize: 9 }}>{result.model}</span>
+      </div>
+
+      {/* Relevance & Classification */}
+      <div className="flex items-center gap-3 mb-2 flex-wrap">
+        <div className="flex items-center gap-1.5">
+          <span className="mono-label">Relevance</span>
+          <span style={{
+            display: "inline-flex", padding: "1px 6px", borderRadius: 4, fontSize: 11,
+            fontFamily: "'JetBrains Mono', monospace", fontWeight: 700,
+            background: result.relevance_score > 0.75 ? "#ECFDF5" : result.relevance_score > 0.6 ? "#FFF7ED" : "#FEF2F2",
+            color: result.relevance_score > 0.75 ? "#059669" : result.relevance_score > 0.6 ? "#D97706" : "#DC2626",
+          }}>
+            {(result.relevance_score * 100).toFixed(1)}%
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <span className="mono-label">Category</span>
+          <span className="type-badge type-trial" style={{ fontSize: 10 }}>{result.primary_category}</span>
+        </div>
+      </div>
+
+      {/* Entities */}
+      {result.entity_summary && (
+        <div className="space-y-2">
+          {result.entity_summary.biomarkers?.length > 0 && (
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="mono-label" style={{ fontSize: 9, minWidth: 60 }}>Biomarkers</span>
+              {result.entity_summary.biomarkers.map((b, i) => (
+                <span key={i} style={{ display: "inline-flex", padding: "1px 6px", borderRadius: 9999, fontSize: 10, fontWeight: 600, background: "#ECFEFF", color: "#0891B2", border: "1px solid #A5F3FC" }}>{b}</span>
+              ))}
+            </div>
+          )}
+          {result.entity_summary.drugs?.length > 0 && (
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="mono-label" style={{ fontSize: 9, minWidth: 60 }}>Drugs</span>
+              {result.entity_summary.drugs.map((d, i) => (
+                <span key={i} style={{ display: "inline-flex", padding: "1px 6px", borderRadius: 9999, fontSize: 10, fontWeight: 600, background: "#EFF6FF", color: "#1D4ED8", border: "1px solid #BFDBFE" }}>{d}</span>
+              ))}
+            </div>
+          )}
+          {result.entity_summary.diseases?.length > 0 && (
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="mono-label" style={{ fontSize: 9, minWidth: 60 }}>Diseases</span>
+              {result.entity_summary.diseases.map((d, i) => (
+                <span key={i} style={{ display: "inline-flex", padding: "1px 6px", borderRadius: 9999, fontSize: 10, fontWeight: 600, background: "#FEF2F2", color: "#DC2626", border: "1px solid #FECACA" }}>{d}</span>
+              ))}
+            </div>
+          )}
+          {result.entity_summary.technologies?.length > 0 && (
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="mono-label" style={{ fontSize: 9, minWidth: 60 }}>Tech</span>
+              {result.entity_summary.technologies.map((t, i) => (
+                <span key={i} style={{ display: "inline-flex", padding: "1px 6px", borderRadius: 9999, fontSize: 10, fontWeight: 600, background: "#F5F3FF", color: "#7C3AED", border: "1px solid #DDD6FE" }}>{t}</span>
+              ))}
+            </div>
           )}
         </div>
-        <h3 className="text-sm text-slate-800 font-medium leading-snug mb-2">{article.title}</h3>
-        {article.journal && <p className="text-xs text-slate-400 italic mb-2">{article.journal}</p>}
-        {article.authors?.length > 0 && (
-          <div className="flex items-center gap-1 mb-3">
-            <Users size={12} className="text-slate-400" />
-            <span className="text-xs text-slate-500">{article.authors.join(", ")}</span>
+      )}
+
+      {/* Classification Scores */}
+      {result.classification_scores && (
+        <div className="mt-2 grid grid-cols-2 gap-1">
+          {Object.entries(result.classification_scores).sort((a, b) => b[1] - a[1]).map(([key, score]) => (
+            <div key={key} className="flex items-center gap-2">
+              <span className="text-xs text-slate-400" style={{ fontSize: 9, minWidth: 100 }}>{key.replace(/_/g, " ")}</span>
+              <div style={{ flex: 1, height: 3, background: "#F1F5F9", borderRadius: 2 }}>
+                <div style={{ height: 3, background: "#1D4ED8", borderRadius: 2, width: `${score * 100}%`, opacity: 0.6 }} />
+              </div>
+              <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 9, color: "#94A3B8" }}>{(score * 100).toFixed(0)}%</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const ArticleCard = ({ article, index }) => {
+  const [bertResult, setBertResult] = useState(null);
+  const [processing, setProcessing] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+
+  const processWithBert = async (e) => {
+    e.stopPropagation();
+    setProcessing(true);
+    try {
+      const res = await axios.post(`${API}/pubmed/${article.pmid}/process`);
+      setBertResult(res.data);
+      setExpanded(true);
+    } catch (e) {
+      console.error("BERT processing error:", e);
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  return (
+    <div className="clinical-card p-5 animate-fade-in-up" style={{ animationDelay: `${index * 40}ms` }} data-testid={`article-${article.pmid}`}>
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex-1">
+          <div className="flex items-center gap-2 mb-2">
+            <span className="mono-label text-teal-600">PMID {article.pmid}</span>
+            {article.pub_date && (
+              <span className="flex items-center gap-1 text-xs text-slate-400">
+                <Calendar size={10} /> {article.pub_date}
+              </span>
+            )}
           </div>
-        )}
-        {article.abstract && (
-          <p className="text-xs text-slate-500 leading-relaxed line-clamp-3">{article.abstract}</p>
-        )}
-      </div>
-      <div className="flex flex-col gap-2 flex-shrink-0">
-        <a
-          href={`https://pubmed.ncbi.nlm.nih.gov/${article.pmid}`}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="p-2 hover:bg-slate-50 rounded-lg transition-colors"
-          data-testid={`article-link-${article.pmid}`}
-        >
-          <ExternalLink size={14} className="text-slate-400" />
-        </a>
-        {article.doi && (
-          <a href={`https://doi.org/${article.doi}`} target="_blank" rel="noopener noreferrer" className="text-xs text-blue-600 hover:text-blue-700 font-medium">DOI</a>
-        )}
+          <h3 className="text-sm text-slate-800 font-medium leading-snug mb-2">{article.title}</h3>
+          {article.journal && <p className="text-xs text-slate-400 italic mb-2">{article.journal}</p>}
+          {article.authors?.length > 0 && (
+            <div className="flex items-center gap-1 mb-2">
+              <Users size={12} className="text-slate-400" />
+              <span className="text-xs text-slate-500">{article.authors.join(", ")}</span>
+            </div>
+          )}
+          {article.abstract && (
+            <p className="text-xs text-slate-500 leading-relaxed line-clamp-2">{article.abstract}</p>
+          )}
+
+          {/* Action buttons */}
+          <div className="flex items-center gap-2 mt-3">
+            <button
+              data-testid={`process-article-${article.pmid}`}
+              onClick={processWithBert}
+              disabled={processing}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all"
+              style={{ background: "#EFF6FF", color: "#1D4ED8", border: "1px solid #BFDBFE" }}
+            >
+              {processing ? <Loader2 size={10} className="animate-spin" /> : <Cpu size={10} />}
+              {processing ? "Processing..." : "PubMed BERT"}
+            </button>
+            {bertResult && (
+              <button
+                onClick={(e) => { e.stopPropagation(); setExpanded(!expanded); }}
+                className="flex items-center gap-1 text-xs text-slate-400 hover:text-slate-600"
+              >
+                {expanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                {expanded ? "Hide" : "Show"} results
+              </button>
+            )}
+          </div>
+
+          {/* BERT Results */}
+          {expanded && bertResult && <BERTArticleResult result={bertResult} />}
+        </div>
+        <div className="flex flex-col gap-2 flex-shrink-0">
+          <a
+            href={`https://pubmed.ncbi.nlm.nih.gov/${article.pmid}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="p-2 hover:bg-slate-50 rounded-lg transition-colors"
+            data-testid={`article-link-${article.pmid}`}
+          >
+            <ExternalLink size={14} className="text-slate-400" />
+          </a>
+          {article.doi && (
+            <a href={`https://doi.org/${article.doi}`} target="_blank" rel="noopener noreferrer" className="text-xs text-blue-600 hover:text-blue-700 font-medium">DOI</a>
+          )}
+        </div>
       </div>
     </div>
-  </div>
-);
+  );
+};
 
 export default function Literature() {
   const [query, setQuery] = useState("");
@@ -140,7 +271,7 @@ export default function Literature() {
           <BookOpen size={32} className="text-slate-300 mx-auto mb-4" />
           <h3 className="heading-md text-lg text-slate-500 mb-2">Search Biomedical Literature</h3>
           <p className="text-sm text-slate-400 max-w-md mx-auto">
-            Search PubMed for the latest biomarker research. Use the quick search buttons above or enter your own query.
+            Search PubMed for the latest biomarker research. Click "PubMed BERT" on any article to extract entities and score relevance.
           </p>
         </div>
       )}

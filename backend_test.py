@@ -34,16 +34,16 @@ class BiomarkerAPITester:
             if expected_vs_actual:
                 print(f"   Expected vs Actual: {expected_vs_actual}")
 
-    def test_api_endpoint(self, endpoint, method="GET", expected_status=200, data=None, expected_fields=None, min_count=None):
+    def test_api_endpoint(self, endpoint, method="GET", expected_status=200, data=None, expected_fields=None, min_count=None, timeout=60):
         """Generic API endpoint tester"""
         url = f"{self.base_url}/api/{endpoint}"
         headers = {'Content-Type': 'application/json'}
         
         try:
             if method == 'GET':
-                response = requests.get(url, headers=headers, timeout=30)
+                response = requests.get(url, headers=headers, timeout=timeout)
             elif method == 'POST':
-                response = requests.post(url, json=data, headers=headers, timeout=30)
+                response = requests.post(url, json=data, headers=headers, timeout=timeout)
 
             # Check status code
             if response.status_code != expected_status:
@@ -116,13 +116,13 @@ class BiomarkerAPITester:
             self.log_test(
                 f"{method} /{endpoint}",
                 False,
-                "Request timeout (>30s)",
-                "Expected: response within 30s, Got: timeout"
+                f"Request timeout (>{timeout}s)",
+                f"Expected: response within {timeout}s, Got: timeout"
             )
             self.flaky_endpoints.append({
                 "endpoint": f"/api/{endpoint}",
                 "failure_rate": "100% timeout",
-                "symptoms": "Request timeout after 30 seconds",
+                "symptoms": f"Request timeout after {timeout} seconds",
                 "workaround": "Increase timeout or check server performance"
             })
             return False, None
@@ -362,6 +362,182 @@ class BiomarkerAPITester:
         
         return success
 
+    def test_transformers_status(self):
+        """Test BERT transformers status endpoint"""
+        print("\n🔍 Testing Transformers Status...")
+        success, data = self.test_api_endpoint(
+            "transformers/status",
+            expected_fields=["pubmed_bert", "bioclinical_bert"]
+        )
+        
+        if success and data:
+            pubmed_bert = data.get("pubmed_bert", {})
+            bioclinical_bert = data.get("bioclinical_bert", {})
+            
+            # Check PubMed BERT structure
+            if "model_id" in pubmed_bert and "loaded" in pubmed_bert and "status" in pubmed_bert:
+                self.log_test("Transformers status - PubMed BERT structure", True, 
+                             f"Model: {pubmed_bert.get('model_id', 'N/A')}")
+                
+                # Check model ID
+                expected_model = "microsoft/BiomedNLP-PubMedBERT-base-uncased-abstract-fulltext"
+                if pubmed_bert.get("model_id") == expected_model:
+                    self.log_test("Transformers - PubMed BERT model ID", True, f"Correct model: {expected_model}")
+                else:
+                    self.log_test("Transformers - PubMed BERT model ID", False,
+                                 f"Expected {expected_model}, got {pubmed_bert.get('model_id')}")
+            else:
+                self.log_test("Transformers status - PubMed BERT structure", False,
+                             "Missing required fields in PubMed BERT data")
+            
+            # Check BioClinical BERT structure
+            if "model_id" in bioclinical_bert and "loaded" in bioclinical_bert and "status" in bioclinical_bert:
+                self.log_test("Transformers status - BioClinical BERT structure", True,
+                             f"Model: {bioclinical_bert.get('model_id', 'N/A')}")
+                
+                # Check model ID
+                expected_model = "emilyalsentzer/Bio_ClinicalBERT"
+                if bioclinical_bert.get("model_id") == expected_model:
+                    self.log_test("Transformers - BioClinical BERT model ID", True, f"Correct model: {expected_model}")
+                else:
+                    self.log_test("Transformers - BioClinical BERT model ID", False,
+                                 f"Expected {expected_model}, got {bioclinical_bert.get('model_id')}")
+            else:
+                self.log_test("Transformers status - BioClinical BERT structure", False,
+                             "Missing required fields in BioClinical BERT data")
+        
+        return success
+
+    def test_pubmed_bert_processing(self):
+        """Test PubMed BERT processing endpoint"""
+        print("\n🔍 Testing PubMed BERT Processing...")
+        
+        # First, get a PMID from PubMed search
+        print("  Getting PMID from PubMed search...")
+        search_success, search_data = self.test_api_endpoint(
+            "pubmed/search?query=biomarker&max_results=5",
+            expected_fields=["results"]
+        )
+        
+        if not search_success or not search_data.get("results"):
+            self.log_test("PubMed BERT - get PMID", False, "Cannot get PMID from PubMed search")
+            return False
+        
+        pmid = search_data["results"][0]["pmid"]
+        self.log_test("PubMed BERT - get PMID", True, f"Using PMID: {pmid}")
+        
+        # Test BERT processing with longer timeout
+        print(f"  Processing PMID {pmid} with PubMed BERT (may take ~10 seconds on first call)...")
+        success, data = self.test_api_endpoint(
+            f"pubmed/{pmid}/process",
+            method="POST",
+            expected_fields=["model", "model_id", "relevance_score", "primary_category", 
+                           "classification_scores", "entities", "entity_summary"]
+        )
+        
+        if success and data:
+            # Validate model info
+            if data.get("model") == "PubMed BERT":
+                self.log_test("PubMed BERT - model name", True, "Model: PubMed BERT")
+            else:
+                self.log_test("PubMed BERT - model name", False,
+                             f"Expected 'PubMed BERT', got '{data.get('model')}'")
+            
+            # Check relevance score
+            relevance = data.get("relevance_score", 0)
+            if 0 <= relevance <= 1:
+                self.log_test("PubMed BERT - relevance score", True, f"Score: {relevance}")
+            else:
+                self.log_test("PubMed BERT - relevance score", False,
+                             f"Score should be 0-1, got {relevance}")
+            
+            # Check entities
+            entities = data.get("entities", [])
+            entity_summary = data.get("entity_summary", {})
+            
+            if len(entities) > 0:
+                self.log_test("PubMed BERT - entities extraction", True, f"Found {len(entities)} entities")
+            else:
+                self.log_test("PubMed BERT - entities extraction", False, "No entities found")
+            
+            # Check entity summary structure
+            expected_categories = ["biomarkers", "drugs", "diseases", "endpoints", "technologies"]
+            missing_cats = [cat for cat in expected_categories if cat not in entity_summary]
+            
+            if not missing_cats:
+                self.log_test("PubMed BERT - entity summary categories", True, "All categories present")
+            else:
+                self.log_test("PubMed BERT - entity summary categories", False,
+                             f"Missing categories: {missing_cats}")
+        
+        return success
+
+    def test_bioclinical_bert_processing(self):
+        """Test BioClinical BERT processing endpoint"""
+        print("\n🔍 Testing BioClinical BERT Processing...")
+        
+        # Use demo trial NCT04165317
+        nct_id = "NCT04165317"
+        print(f"  Processing trial {nct_id} with BioClinical BERT (may take ~10 seconds on first call)...")
+        
+        success, data = self.test_api_endpoint(
+            f"trials/{nct_id}/process-bert",
+            method="POST",
+            expected_fields=["model", "model_id", "entities", "entity_summary", 
+                           "biomarker_drug_relationships", "detected_line_of_therapy", "trial_classification"]
+        )
+        
+        if success and data:
+            # Validate model info
+            if data.get("model") == "BioClinical BERT":
+                self.log_test("BioClinical BERT - model name", True, "Model: BioClinical BERT")
+            else:
+                self.log_test("BioClinical BERT - model name", False,
+                             f"Expected 'BioClinical BERT', got '{data.get('model')}'")
+            
+            # Check entities
+            entities = data.get("entities", [])
+            entity_summary = data.get("entity_summary", {})
+            
+            if len(entities) > 0:
+                self.log_test("BioClinical BERT - entities extraction", True, f"Found {len(entities)} entities")
+            else:
+                self.log_test("BioClinical BERT - entities extraction", False, "No entities found")
+            
+            # Check biomarker-drug relationships
+            relationships = data.get("biomarker_drug_relationships", [])
+            if len(relationships) > 0:
+                self.log_test("BioClinical BERT - biomarker-drug pairs", True, f"Found {len(relationships)} relationships")
+                
+                # Validate relationship structure
+                first_rel = relationships[0]
+                if "biomarker" in first_rel and "drug" in first_rel and "relationship_score" in first_rel:
+                    self.log_test("BioClinical BERT - relationship structure", True,
+                                 f"Example: {first_rel['biomarker']} - {first_rel['drug']} (score: {first_rel['relationship_score']})")
+                else:
+                    self.log_test("BioClinical BERT - relationship structure", False,
+                                 "Missing required fields in relationships")
+            else:
+                self.log_test("BioClinical BERT - biomarker-drug pairs", False, "No relationships found")
+            
+            # Check line of therapy detection
+            line_of_therapy = data.get("detected_line_of_therapy", [])
+            if len(line_of_therapy) > 0:
+                self.log_test("BioClinical BERT - line of therapy", True, f"Detected: {', '.join(line_of_therapy)}")
+            else:
+                self.log_test("BioClinical BERT - line of therapy", False, "No line of therapy detected")
+            
+            # Check trial classification
+            trial_class = data.get("trial_classification", {})
+            if "is_biomarker_driven" in trial_class and "therapeutic_area" in trial_class:
+                self.log_test("BioClinical BERT - trial classification", True,
+                             f"Biomarker-driven: {trial_class.get('is_biomarker_driven')}")
+            else:
+                self.log_test("BioClinical BERT - trial classification", False,
+                             "Missing trial classification fields")
+        
+        return success
+
     def run_all_tests(self):
         """Run comprehensive API testing"""
         print("🚀 Starting Biomarker Intelligence Framework API Testing")
@@ -379,6 +555,11 @@ class BiomarkerAPITester:
         test_results.append(self.test_pubmed_search())
         test_results.append(self.test_knowledge_graph())
         test_results.append(self.test_ai_agent_chat())
+        
+        # New BERT-specific tests
+        test_results.append(self.test_transformers_status())
+        test_results.append(self.test_pubmed_bert_processing())
+        test_results.append(self.test_bioclinical_bert_processing())
 
         # Print summary
         print("\n" + "=" * 80)

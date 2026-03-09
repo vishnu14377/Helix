@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
 import axios from "axios";
-import { Search, ExternalLink, ChevronRight, X, Loader2, FlaskConical, Sparkles } from "lucide-react";
+import { Search, ExternalLink, ChevronRight, X, Loader2, FlaskConical, Sparkles, Cpu, Dna } from "lucide-react";
 import { ScrollArea } from "@/components/ui/scroll-area";
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
@@ -19,7 +19,114 @@ const EXTRACTION_FIELDS = [
   { key: "secondary_outcome", label: "Secondary Outcome" },
 ];
 
-const TrialDetail = ({ trial, onClose, onAnalyze, analyzing }) => (
+const EntityBadge = ({ entity }) => {
+  const colors = {
+    biomarker: { bg: "#ECFEFF", color: "#0891B2", border: "#A5F3FC" },
+    drug: { bg: "#EFF6FF", color: "#1D4ED8", border: "#BFDBFE" },
+    disease: { bg: "#FEF2F2", color: "#DC2626", border: "#FECACA" },
+    clinical_endpoint: { bg: "#FFF7ED", color: "#D97706", border: "#FDE68A" },
+    testing_technology: { bg: "#F5F3FF", color: "#7C3AED", border: "#DDD6FE" },
+  };
+  const c = colors[entity.type] || { bg: "#F1F5F9", color: "#64748B", border: "#E2E8F0" };
+  return (
+    <span style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "2px 8px", borderRadius: 9999, fontSize: 11, fontWeight: 600, background: c.bg, color: c.color, border: `1px solid ${c.border}` }}>
+      {entity.text}
+      <span style={{ fontSize: 9, opacity: 0.7 }}>{(entity.attention_score * 100).toFixed(0)}%</span>
+    </span>
+  );
+};
+
+const BERTResultPanel = ({ result }) => {
+  if (!result) return null;
+  return (
+    <div className="px-6 py-4 border-b border-slate-100" data-testid="bert-result-panel">
+      <div className="flex items-center gap-2 mb-3">
+        <Cpu size={14} className="text-blue-600" />
+        <span className="mono-label" style={{ color: "#1D4ED8" }}>BioClinical BERT Analysis</span>
+        <span className="transformer-badge transformer-active" style={{ fontSize: 9 }}>{result.model}</span>
+      </div>
+
+      {/* Entity Summary */}
+      <div className="space-y-3 mb-4">
+        {result.entity_summary?.biomarkers?.length > 0 && (
+          <div>
+            <div className="mono-label mb-1" style={{ color: "#0891B2" }}>Biomarkers Detected</div>
+            <div className="flex flex-wrap gap-1.5">
+              {result.entity_summary.biomarkers.map((b, i) => (
+                <span key={i} style={{ display: "inline-flex", padding: "2px 8px", borderRadius: 9999, fontSize: 11, fontWeight: 600, background: "#ECFEFF", color: "#0891B2", border: "1px solid #A5F3FC" }}>{b}</span>
+              ))}
+            </div>
+          </div>
+        )}
+        {result.entity_summary?.drugs?.length > 0 && (
+          <div>
+            <div className="mono-label mb-1" style={{ color: "#1D4ED8" }}>Drugs Identified</div>
+            <div className="flex flex-wrap gap-1.5">
+              {result.entity_summary.drugs.map((d, i) => (
+                <span key={i} style={{ display: "inline-flex", padding: "2px 8px", borderRadius: 9999, fontSize: 11, fontWeight: 600, background: "#EFF6FF", color: "#1D4ED8", border: "1px solid #BFDBFE" }}>{d}</span>
+              ))}
+            </div>
+          </div>
+        )}
+        {result.entity_summary?.diseases?.length > 0 && (
+          <div>
+            <div className="mono-label mb-1" style={{ color: "#DC2626" }}>Diseases</div>
+            <div className="flex flex-wrap gap-1.5">
+              {result.entity_summary.diseases.map((d, i) => (
+                <span key={i} style={{ display: "inline-flex", padding: "2px 8px", borderRadius: 9999, fontSize: 11, fontWeight: 600, background: "#FEF2F2", color: "#DC2626", border: "1px solid #FECACA" }}>{d}</span>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Biomarker-Drug Relationships */}
+      {result.biomarker_drug_relationships?.length > 0 && (
+        <div className="mb-4">
+          <div className="mono-label mb-2">Biomarker-Drug Relationships</div>
+          <div className="space-y-1.5">
+            {result.biomarker_drug_relationships.map((pair, i) => (
+              <div key={i} className="flex items-center gap-2 text-xs" style={{ background: "#F8FAFC", borderRadius: 6, padding: "6px 10px" }}>
+                <span style={{ color: "#0891B2", fontWeight: 600 }}>{pair.biomarker}</span>
+                <span style={{ color: "#94A3B8" }}>-</span>
+                <span style={{ color: "#1D4ED8", fontWeight: 600 }}>{pair.drug}</span>
+                <span className="ml-auto" style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 10, color: "#64748B" }}>
+                  score: {pair.relationship_score}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Line of Therapy */}
+      {result.detected_line_of_therapy?.length > 0 && (
+        <div className="mb-3">
+          <div className="mono-label mb-1">Detected Line of Therapy</div>
+          <div className="flex flex-wrap gap-1.5">
+            {result.detected_line_of_therapy.map((lot, i) => (
+              <span key={i} className="type-badge type-endpoint">{lot}</span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Classification */}
+      {result.trial_classification && (
+        <div className="flex items-center gap-3 text-xs text-slate-500">
+          {result.trial_classification.is_biomarker_driven && (
+            <span className="flex items-center gap-1"><Dna size={10} className="text-teal-500" /> Biomarker-driven</span>
+          )}
+          {result.trial_classification.has_companion_diagnostic && (
+            <span className="flex items-center gap-1"><Cpu size={10} className="text-violet-500" /> CDx Required</span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const TrialDetail = ({ trial, onClose, onAnalyze, analyzing, onBertProcess, bertProcessing, bertResult }) => (
   <div className="fixed inset-0 z-50 flex" data-testid="trial-detail-panel">
     <div className="absolute inset-0 bg-black/20 backdrop-blur-sm" onClick={onClose} />
     <div className="relative ml-auto w-full max-w-2xl bg-white border-l border-slate-200 overflow-hidden flex flex-col animate-fade-in-up shadow-2xl" style={{ animationDuration: "0.25s" }}>
@@ -50,20 +157,36 @@ const TrialDetail = ({ trial, onClose, onAnalyze, analyzing }) => (
             <p className="text-sm text-slate-600 leading-relaxed">{trial.brief_summary || "No summary available"}</p>
           </div>
 
+          {/* Processing Buttons */}
+          <div className="px-6 py-3 border-b border-slate-100 flex items-center gap-2 flex-wrap">
+            <button
+              data-testid="process-bert-btn"
+              onClick={onBertProcess}
+              disabled={bertProcessing}
+              className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium transition-all"
+              style={{ background: "#EFF6FF", color: "#1D4ED8", border: "1px solid #BFDBFE" }}
+            >
+              {bertProcessing ? <Loader2 size={12} className="animate-spin" /> : <Cpu size={12} />}
+              {bertProcessing ? "Processing..." : "BioClinical BERT"}
+            </button>
+            <button
+              data-testid="analyze-trial-btn"
+              onClick={onAnalyze}
+              disabled={analyzing}
+              className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium transition-all"
+              style={{ background: "#F5F3FF", color: "#7C3AED", border: "1px solid #DDD6FE" }}
+            >
+              {analyzing ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
+              {analyzing ? "Analyzing..." : "AI Analyze (Claude)"}
+            </button>
+          </div>
+
+          {/* BERT Results */}
+          {bertResult && <BERTResultPanel result={bertResult} />}
+
+          {/* Extracted Fields */}
           <div className="px-6 py-3 border-b border-slate-100">
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="heading-md text-base">Extracted Biomarker Fields</h3>
-              <button
-                data-testid="analyze-trial-btn"
-                onClick={onAnalyze}
-                disabled={analyzing}
-                className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium transition-all"
-                style={{ background: analyzing ? "#F5F3FF" : "#F5F3FF", color: "#7C3AED", border: "1px solid #DDD6FE" }}
-              >
-                {analyzing ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
-                {analyzing ? "Analyzing..." : "AI Analyze"}
-              </button>
-            </div>
+            <h3 className="heading-md text-base mb-2">Extracted Biomarker Fields</h3>
             {EXTRACTION_FIELDS.map(({ key, label }) => (
               <div key={key} className="trial-field" data-testid={`field-${key}`}>
                 <div className="trial-field-label">{label}</div>
@@ -74,7 +197,7 @@ const TrialDetail = ({ trial, onClose, onAnalyze, analyzing }) => (
 
           {trial.ai_analysis && (
             <div className="px-6 py-4 border-b border-slate-100">
-              <div className="mono-label mb-2" style={{ color: "#7C3AED" }}>AI Analysis</div>
+              <div className="mono-label mb-2" style={{ color: "#7C3AED" }}>Claude AI Analysis</div>
               <div className="text-sm text-slate-600 leading-relaxed whitespace-pre-wrap" style={{ background: "#F5F3FF", border: "1px solid #EDE9FE", borderRadius: 8, padding: 16 }}>
                 {trial.ai_analysis}
               </div>
@@ -102,6 +225,8 @@ export default function ClinicalTrials() {
   const [selectedTrial, setSelectedTrial] = useState(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
+  const [bertProcessing, setBertProcessing] = useState(false);
+  const [bertResult, setBertResult] = useState(null);
   const [demoTrial, setDemoTrial] = useState(null);
 
   useEffect(() => {
@@ -133,6 +258,7 @@ export default function ClinicalTrials() {
 
   const openTrial = async (nctId) => {
     setLoadingDetail(true);
+    setBertResult(null);
     try {
       const res = await axios.get(`${API}/trials/${nctId}`);
       setSelectedTrial(res.data);
@@ -153,6 +279,19 @@ export default function ClinicalTrials() {
       console.error("Analysis error:", e);
     } finally {
       setAnalyzing(false);
+    }
+  };
+
+  const processBert = async () => {
+    if (!selectedTrial) return;
+    setBertProcessing(true);
+    try {
+      const res = await axios.post(`${API}/trials/${selectedTrial.nct_id}/process-bert`);
+      setBertResult(res.data);
+    } catch (e) {
+      console.error("BERT processing error:", e);
+    } finally {
+      setBertProcessing(false);
     }
   };
 
@@ -187,7 +326,7 @@ export default function ClinicalTrials() {
       </form>
 
       {demoTrial && (
-        <div className="clinical-card p-4 mb-6 cursor-pointer" onClick={() => setSelectedTrial(demoTrial)} data-testid="demo-trial-card">
+        <div className="clinical-card p-4 mb-6 cursor-pointer" onClick={() => { setSelectedTrial(demoTrial); setBertResult(null); }} data-testid="demo-trial-card">
           <div className="flex items-center gap-3 mb-2">
             <FlaskConical size={16} className="text-blue-600" />
             <span className="mono-label text-blue-600">Featured Demo Trial</span>
@@ -247,7 +386,15 @@ export default function ClinicalTrials() {
       )}
 
       {selectedTrial && (
-        <TrialDetail trial={selectedTrial} onClose={() => setSelectedTrial(null)} onAnalyze={analyzeTrial} analyzing={analyzing} />
+        <TrialDetail
+          trial={selectedTrial}
+          onClose={() => { setSelectedTrial(null); setBertResult(null); }}
+          onAnalyze={analyzeTrial}
+          analyzing={analyzing}
+          onBertProcess={processBert}
+          bertProcessing={bertProcessing}
+          bertResult={bertResult}
+        />
       )}
     </div>
   );

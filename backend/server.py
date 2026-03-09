@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 import asyncio
 import requests as sync_requests
 from emergentintegrations.llm.chat import LlmChat, UserMessage
+from bert_processors import get_pubmed_bert, get_bioclinical_bert
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -347,6 +348,96 @@ async def search_pubmed(query: str = Query("biomarker"), max_results: int = Quer
     except Exception as e:
         logger.error(f"PubMed search error: {e}")
         raise HTTPException(status_code=502, detail="Failed to search PubMed")
+
+# ─── Routes: BERT Processing ─────────────────────────────────────────────────
+
+@api_router.post("/pubmed/{pmid}/process")
+async def process_article_with_bert(pmid: str):
+    """Process a PubMed article through PubMed BERT transformer."""
+    # Check cache
+    cached = await db.bert_results.find_one({"pmid": pmid, "model": "PubMed BERT"}, {"_id": 0})
+    if cached:
+        return cached
+
+    # Get article from DB or fetch
+    article = await db.articles.find_one({"pmid": pmid}, {"_id": 0})
+    if not article:
+        raise HTTPException(status_code=404, detail="Article not found. Search PubMed first.")
+
+    try:
+        processor = get_pubmed_bert()
+        result = await asyncio.to_thread(
+            processor.process_article,
+            article.get("title", ""),
+            article.get("abstract", "")
+        )
+        result["pmid"] = pmid
+        result["processed_at"] = datetime.now(timezone.utc).isoformat()
+
+        # Cache result
+        await db.bert_results.insert_one({**result})
+        return result
+    except Exception as e:
+        logger.error(f"PubMed BERT processing error: {e}")
+        raise HTTPException(status_code=500, detail=f"PubMed BERT processing failed: {str(e)}")
+
+@api_router.post("/trials/{nct_id}/process-bert")
+async def process_trial_with_bert(nct_id: str):
+    """Process a clinical trial through BioClinical BERT transformer."""
+    # Check cache
+    cached = await db.bert_results.find_one({"nct_id": nct_id, "model": "BioClinical BERT"}, {"_id": 0})
+    if cached:
+        return cached
+
+    trial = await db.trials.find_one({"nct_id": nct_id}, {"_id": 0})
+    if not trial:
+        raise HTTPException(status_code=404, detail="Trial not found. Fetch it first.")
+
+    try:
+        processor = get_bioclinical_bert()
+        result = await asyncio.to_thread(processor.process_trial, trial)
+        result["nct_id"] = nct_id
+        result["processed_at"] = datetime.now(timezone.utc).isoformat()
+
+        # Update trial with BERT-extracted fields
+        update = {}
+        if result.get("entity_summary", {}).get("biomarkers"):
+            biomarker_str = ", ".join(result["entity_summary"]["biomarkers"])
+            if not trial.get("biomarker") or trial["biomarker"] == "":
+                update["biomarker"] = biomarker_str
+            update["bert_biomarkers"] = result["entity_summary"]["biomarkers"]
+        if result.get("detected_line_of_therapy"):
+            lot = "; ".join(result["detected_line_of_therapy"])
+            if not trial.get("line_of_therapy") or trial["line_of_therapy"] == "":
+                update["line_of_therapy"] = lot
+            update["bert_line_of_therapy"] = result["detected_line_of_therapy"]
+        if update:
+            await db.trials.update_one({"nct_id": nct_id}, {"$set": update})
+
+        # Cache result
+        await db.bert_results.insert_one({**result})
+        return result
+    except Exception as e:
+        logger.error(f"BioClinical BERT processing error: {e}")
+        raise HTTPException(status_code=500, detail=f"BioClinical BERT processing failed: {str(e)}")
+
+@api_router.get("/transformers/status")
+async def get_transformers_status():
+    """Get the loading status of transformer models."""
+    pubmed_bert = get_pubmed_bert()
+    bioclinical_bert = get_bioclinical_bert()
+    return {
+        "pubmed_bert": {
+            "model_id": pubmed_bert.MODEL_NAME,
+            "loaded": pubmed_bert._loaded,
+            "status": "ready" if pubmed_bert._loaded else "idle",
+        },
+        "bioclinical_bert": {
+            "model_id": bioclinical_bert.MODEL_NAME,
+            "loaded": bioclinical_bert._loaded,
+            "status": "ready" if bioclinical_bert._loaded else "idle",
+        },
+    }
 
 # ─── Routes: Knowledge Graph ─────────────────────────────────────────────────
 
