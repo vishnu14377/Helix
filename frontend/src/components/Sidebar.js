@@ -1,4 +1,4 @@
-import { LayoutDashboard, FlaskConical, BookOpen, Share2, Bot, Database } from "lucide-react";
+import { LayoutDashboard, FlaskConical, BookOpen, Share2, Bot, Database, Cpu } from "lucide-react";
 
 const navItems = [
   { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
@@ -9,19 +9,20 @@ const navItems = [
 ];
 
 const dataSourceItems = [
-  { label: "ClinicalTrials.gov", status: "active" },
-  { label: "PubMed", status: "active" },
-  { label: "Diagnostics DB", status: "planned" },
-  { label: "Competitive Intel", status: "planned" },
-  { label: "News & Conf.", status: "planned" },
+  { label: "PubMed", transformer: "PubMed BERT", status: "active" },
+  { label: "ClinicalTrials.gov", transformer: "BioClinical BERT", status: "active" },
+  { label: "Internal data APIs", transformer: "BioClinical BERT", status: "planned" },
+  { label: "Diagnostic DB", transformer: "SAP BERT", status: "planned" },
+  { label: "Conferences", transformer: "SEI BERT/BIO GPT", status: "planned" },
+  { label: "News/Press", transformer: "DeBERTa-V3", status: "planned" },
 ];
 
 export const Sidebar = ({ activePage, onNavigate }) => {
   return (
     <aside className="app-sidebar" data-testid="sidebar">
       <div className="sidebar-logo">
-        <h1>BiomarkerIQ</h1>
-        <p>Intelligence Agent</p>
+        <h1>HELIX</h1>
+        <p>Biomarker Intelligence</p>
       </div>
       <nav className="sidebar-nav">
         <div className="sidebar-section-label">Navigation</div>
@@ -36,18 +37,24 @@ export const Sidebar = ({ activePage, onNavigate }) => {
             <span>{item.label}</span>
           </button>
         ))}
-        <div className="sidebar-section-label">Data Sources</div>
+        <div className="sidebar-section-label">Data Transformers</div>
         {dataSourceItems.map((item) => (
-          <div key={item.label} className="sidebar-link" style={{ cursor: "default", fontSize: 13 }}>
-            <Database style={{ width: 14, height: 14 }} />
-            <span>{item.label}</span>
+          <div key={item.label} className="sidebar-link" style={{ cursor: "default", fontSize: 12, padding: "8px 12px", flexWrap: "wrap", gap: 6 }}>
+            <Database style={{ width: 14, height: 14, flexShrink: 0 }} />
+            <span style={{ flex: 1, minWidth: 0 }}>{item.label}</span>
             <span className={`status-dot ${item.status === "active" ? "status-active" : "status-planned"}`} />
+            <div style={{ width: "100%", paddingLeft: 26 }}>
+              <span className={`transformer-badge ${item.status === "active" ? "transformer-active" : "transformer-mock"}`}>
+                <Cpu style={{ width: 8, height: 8 }} />
+                {item.transformer}
+              </span>
+            </div>
           </div>
         ))}
       </nav>
-      <div style={{ padding: "16px 20px", borderTop: "1px solid rgba(51,65,85,0.3)" }}>
-        <p style={{ fontSize: 10, color: "#475569", fontFamily: "'JetBrains Mono', monospace", margin: 0 }}>
-          v1.0 // Precision Medicine
+      <div style={{ padding: "16px 20px", borderTop: "1px solid #E2E8F0" }}>
+        <p style={{ fontSize: 10, color: "#94A3B8", fontFamily: "'JetBrains Mono', monospace", margin: 0 }}>
+          HELIX v1.0
         </p>
       </div>
     </aside>

@@ -411,12 +411,12 @@ async def get_data_sources():
     now = datetime.now(timezone.utc).isoformat()
     return {
         "sources": [
-            {"name": "ClinicalTrials.gov", "type": "clinical_trials", "status": "active", "description": "US clinical trials registry - real-time search", "last_scan": now, "records": await db.trials.count_documents({})},
-            {"name": "PubMed", "type": "literature", "status": "active", "description": "Biomedical literature database - real-time search", "last_scan": now, "records": await db.articles.count_documents({})},
-            {"name": "Diagnostics Database", "type": "diagnostics", "status": "planned", "description": "Biomarker testing technologies & CDx partnerships", "last_scan": None, "records": 0},
-            {"name": "Competitive Intelligence", "type": "competitive", "status": "planned", "description": "Competitor biomarker strategies & CDx partnerships", "last_scan": None, "records": 0},
-            {"name": "News & Conferences", "type": "news", "status": "planned", "description": "ASCO, AACR abstracts, press releases", "last_scan": None, "records": 0},
-            {"name": "Internal Data", "type": "internal", "status": "planned", "description": "Trial data, translational research datasets", "last_scan": None, "records": 0},
+            {"name": "PubMed", "type": "literature", "status": "active", "transformer": "PubMed BERT", "description": "Biomedical literature - new biomarker discoveries, validation studies, translational research", "last_scan": now, "records": await db.articles.count_documents({})},
+            {"name": "ClinicalTrials.gov", "type": "clinical_trials", "status": "active", "transformer": "BioClinical BERT", "description": "Clinical trials - biomarkers used in trials, line of therapy, patient selection markers", "last_scan": now, "records": await db.trials.count_documents({})},
+            {"name": "Internal data APIs", "type": "internal", "status": "planned", "transformer": "BioClinical BERT", "description": "Trial data, translational research datasets, internal biomarker programs", "last_scan": None, "records": 0},
+            {"name": "Diagnostic DB", "type": "diagnostics", "status": "planned", "transformer": "SAP BERT", "description": "Biomarker testing technologies, diagnostic companies, CDx partnerships", "last_scan": None, "records": 0},
+            {"name": "Conferences", "type": "conferences", "status": "planned", "transformer": "SEI BERT/BIO GPT", "description": "ASCO, AACR conference abstracts, publications, press releases", "last_scan": None, "records": 0},
+            {"name": "News/Press Releases", "type": "news", "status": "planned", "transformer": "DeBERTa-V3/LongFormer", "description": "CDx partnerships, biomarker announcements, regulatory approvals", "last_scan": None, "records": 0},
         ]
     }
 
