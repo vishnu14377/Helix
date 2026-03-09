@@ -12,6 +12,8 @@ from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
 import xml.etree.ElementTree as ET
+import asyncio
+import requests as sync_requests
 from emergentintegrations.llm.chat import LlmChat, UserMessage
 
 ROOT_DIR = Path(__file__).parent
@@ -221,40 +223,51 @@ async def get_dashboard_stats():
 
 # ─── Routes: Clinical Trials ─────────────────────────────────────────────────
 
+CT_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; BiomarkerIQ/1.0)", "Accept": "application/json"}
+
+def _search_trials_sync(query, page_size):
+    r = sync_requests.get(
+        "https://clinicaltrials.gov/api/v2/studies",
+        params={"query.term": query, "pageSize": page_size, "format": "json"},
+        headers=CT_HEADERS, timeout=30
+    )
+    r.raise_for_status()
+    return r.json()
+
+def _fetch_trial_sync(nct_id):
+    r = sync_requests.get(
+        f"https://clinicaltrials.gov/api/v2/studies/{nct_id}",
+        params={"format": "json"},
+        headers=CT_HEADERS, timeout=30
+    )
+    r.raise_for_status()
+    return r.json()
+
 @api_router.get("/trials/search")
 async def search_trials(query: str = Query("biomarker"), page_size: int = Query(10)):
     try:
-        async with httpx.AsyncClient() as hc:
-            response = await hc.get(
-                "https://clinicaltrials.gov/api/v2/studies",
-                params={"query.term": query, "pageSize": page_size, "format": "json"},
-                timeout=30.0
-            )
-            if response.status_code != 200:
-                raise HTTPException(status_code=response.status_code, detail="ClinicalTrials.gov API error")
-
-            data = response.json()
-            studies = data.get("studies", [])
-            results = []
-            for study in studies:
-                protocol = study.get("protocolSection", {})
-                id_mod = protocol.get("identificationModule", {})
-                status_mod = protocol.get("statusModule", {})
-                cond_mod = protocol.get("conditionsModule", {})
-                arms_mod = protocol.get("armsInterventionsModule", {})
-                design_mod = protocol.get("designModule", {})
-                sponsor_mod = protocol.get("sponsorCollaboratorsModule", {})
-                results.append({
-                    "nct_id": id_mod.get("nctId", ""),
-                    "title": id_mod.get("briefTitle", ""),
-                    "status": status_mod.get("overallStatus", ""),
-                    "conditions": cond_mod.get("conditions", []),
-                    "interventions": [i.get("name", "") for i in arms_mod.get("interventions", [])],
-                    "phase": ", ".join(design_mod.get("phases", [])),
-                    "sponsor": sponsor_mod.get("leadSponsor", {}).get("name", ""),
-                })
-            return {"results": results, "total": data.get("totalCount", 0)}
-    except httpx.HTTPError as e:
+        data = await asyncio.to_thread(_search_trials_sync, query, page_size)
+        studies = data.get("studies", [])
+        results = []
+        for study in studies:
+            protocol = study.get("protocolSection", {})
+            id_mod = protocol.get("identificationModule", {})
+            status_mod = protocol.get("statusModule", {})
+            cond_mod = protocol.get("conditionsModule", {})
+            arms_mod = protocol.get("armsInterventionsModule", {})
+            design_mod = protocol.get("designModule", {})
+            sponsor_mod = protocol.get("sponsorCollaboratorsModule", {})
+            results.append({
+                "nct_id": id_mod.get("nctId", ""),
+                "title": id_mod.get("briefTitle", ""),
+                "status": status_mod.get("overallStatus", ""),
+                "conditions": cond_mod.get("conditions", []),
+                "interventions": [i.get("name", "") for i in arms_mod.get("interventions", [])],
+                "phase": ", ".join(design_mod.get("phases", [])),
+                "sponsor": sponsor_mod.get("leadSponsor", {}).get("name", ""),
+            })
+        return {"results": results, "total": data.get("totalCount", 0)}
+    except Exception as e:
         logger.error(f"ClinicalTrials.gov API error: {e}")
         raise HTTPException(status_code=502, detail="Failed to reach ClinicalTrials.gov")
 
@@ -265,22 +278,12 @@ async def get_trial_detail(nct_id: str):
         return cached
 
     try:
-        async with httpx.AsyncClient() as hc:
-            response = await hc.get(
-                f"https://clinicaltrials.gov/api/v2/studies/{nct_id}",
-                params={"format": "json"},
-                timeout=30.0
-            )
-            if response.status_code != 200:
-                raise HTTPException(status_code=404, detail="Trial not found")
-
-            data = response.json()
-            trial = extract_trial_fields(data, nct_id)
-            trial["created_at"] = datetime.now(timezone.utc).isoformat()
-
-            await db.trials.insert_one({**trial})
-            return trial
-    except httpx.HTTPError as e:
+        data = await asyncio.to_thread(_fetch_trial_sync, nct_id)
+        trial = extract_trial_fields(data, nct_id)
+        trial["created_at"] = datetime.now(timezone.utc).isoformat()
+        await db.trials.insert_one({**trial})
+        return trial
+    except Exception as e:
         logger.error(f"ClinicalTrials.gov fetch error: {e}")
         raise HTTPException(status_code=502, detail="Failed to fetch trial")
 
