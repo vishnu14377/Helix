@@ -85,3 +85,20 @@ Build an AI agent that continuously hunts for biomarker intelligence across inte
   - Conferences → SEI BERT/BIO GPT (Mock)
   - News/Press Releases → DeBERTa-V3/LongFormer (Mock)
 - Test results: Backend 100% (22/22), Frontend 100%
+
+## Iteration 3 Updates (March 9, 2026) - Real BERT Transformer Integration
+- Installed PyTorch CPU + HuggingFace Transformers on backend
+- **PubMed BERT** (microsoft/BiomedNLP-PubMedBERT-base-uncased-abstract-fulltext):
+  - Processes PubMed articles for entity extraction (biomarkers, drugs, diseases, technologies)
+  - Computes biomarker relevance scores (91.2% for PD-L1 bladder cancer article)
+  - Classifies articles: Biomarker Discovery, Validation Study, Translational Research, CDx, Therapeutic Response
+  - Uses attention weights + biomedical dictionary for NER
+- **BioClinical BERT** (emilyalsentzer/Bio_ClinicalBERT):
+  - Processes clinical trials for biomarker-drug relationship extraction with confidence scores
+  - Extracts clinical entities from trial descriptions + eligibility criteria
+  - Detects line of therapy (First-line, Maintenance, Neoadjuvant, etc.)
+  - Identifies biomarker-driven trials and CDx requirements
+- Both models lazy-loaded (first call ~5s, subsequent ~2s)
+- Results cached in MongoDB bert_results collection
+- Frontend: "PubMed BERT" and "BioClinical BERT" buttons on article/trial detail views
+- Test results: Backend 100% (41/41), Frontend 100%
