@@ -1,34 +1,290 @@
-.App-logo {
-    height: 40vmin;
-    pointer-events: none;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-    .App-logo {
-        animation: App-logo-spin infinite 20s linear;
-    }
-}
-
-.App-header {
-    background-color: #0f0f10;
+/* Layout */
+.app-layout {
+    display: flex;
     min-height: 100vh;
+    background: #050505;
+}
+
+.app-sidebar {
+    width: 240px;
+    min-width: 240px;
+    background: rgba(15, 23, 42, 0.6);
+    backdrop-filter: blur(20px);
+    border-right: 1px solid rgba(51, 65, 85, 0.3);
     display: flex;
     flex-direction: column;
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 50;
+}
+
+.app-main {
+    flex: 1;
+    margin-left: 240px;
+    min-height: 100vh;
+    overflow-x: hidden;
+}
+
+/* Sidebar */
+.sidebar-logo {
+    padding: 24px 20px;
+    border-bottom: 1px solid rgba(51, 65, 85, 0.3);
+}
+
+.sidebar-logo h1 {
+    font-family: 'Outfit', sans-serif;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    background: linear-gradient(135deg, #3B82F6, #06B6D4);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+    margin: 0;
+}
+
+.sidebar-logo p {
+    font-size: 11px;
+    color: #475569;
+    margin: 4px 0 0 0;
+    font-family: 'JetBrains Mono', monospace;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+}
+
+.sidebar-nav {
+    flex: 1;
+    padding: 16px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.sidebar-link {
+    display: flex;
     align-items: center;
-    justify-content: center;
-    font-size: calc(10px + 2vmin);
-    color: white;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    color: #94A3B8;
+    text-decoration: none;
+    font-size: 14px;
+    font-weight: 500;
+    transition: all 0.2s;
+    cursor: pointer;
+    border: none;
+    background: none;
+    width: 100%;
+    text-align: left;
 }
 
-.App-link {
-    color: #61dafb;
+.sidebar-link:hover {
+    background: rgba(30, 41, 59, 0.5);
+    color: #E2E8F0;
 }
 
-@keyframes App-logo-spin {
-    from {
-        transform: rotate(0deg);
-    }
-    to {
-        transform: rotate(360deg);
-    }
+.sidebar-link.active {
+    background: rgba(59, 130, 246, 0.1);
+    color: #3B82F6;
+    border: 1px solid rgba(59, 130, 246, 0.15);
+}
+
+.sidebar-link svg {
+    width: 18px;
+    height: 18px;
+    flex-shrink: 0;
+}
+
+.sidebar-section-label {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.12em;
+    color: #475569;
+    padding: 16px 12px 6px;
+    margin-top: 8px;
+}
+
+/* Status indicator */
+.status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    display: inline-block;
+    margin-left: auto;
+}
+
+.status-active {
+    background: #10B981;
+    box-shadow: 0 0 6px rgba(16,185,129,0.5);
+}
+
+.status-planned {
+    background: #475569;
+}
+
+/* Heading styles */
+.heading-lg {
+    font-family: 'Outfit', sans-serif;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+}
+
+.heading-md {
+    font-family: 'Outfit', sans-serif;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+}
+
+.mono-label {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.12em;
+    color: #64748B;
+}
+
+/* Metric cards */
+.metric-card {
+    background: rgba(15, 23, 42, 0.5);
+    backdrop-filter: blur(16px);
+    border: 1px solid rgba(51, 65, 85, 0.4);
+    border-radius: 12px;
+    padding: 20px;
+    transition: all 0.3s;
+}
+
+.metric-card:hover {
+    border-color: rgba(59, 130, 246, 0.3);
+    box-shadow: 0 0 20px -10px rgba(59,130,246,0.2);
+}
+
+.metric-value {
+    font-family: 'Outfit', sans-serif;
+    font-size: 32px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+}
+
+/* Data table */
+.data-table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+}
+
+.data-table th {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: #64748B;
+    padding: 10px 16px;
+    text-align: left;
+    border-bottom: 1px solid rgba(51, 65, 85, 0.3);
+}
+
+.data-table td {
+    padding: 12px 16px;
+    font-size: 13px;
+    color: #CBD5E1;
+    border-bottom: 1px solid rgba(51, 65, 85, 0.15);
+}
+
+.data-table tr:hover td {
+    background: rgba(30, 41, 59, 0.3);
+}
+
+/* Type badges */
+.type-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 9999px;
+    font-size: 11px;
+    font-weight: 500;
+    border: 1px solid;
+}
+
+.type-drug {
+    background: rgba(59,130,246,0.1);
+    color: #60A5FA;
+    border-color: rgba(59,130,246,0.2);
+}
+
+.type-biomarker {
+    background: rgba(6,182,212,0.1);
+    color: #22D3EE;
+    border-color: rgba(6,182,212,0.2);
+}
+
+.type-disease {
+    background: rgba(239,68,68,0.1);
+    color: #F87171;
+    border-color: rgba(239,68,68,0.2);
+}
+
+.type-trial {
+    background: rgba(139,92,246,0.1);
+    color: #A78BFA;
+    border-color: rgba(139,92,246,0.2);
+}
+
+.type-endpoint {
+    background: rgba(16,185,129,0.1);
+    color: #34D399;
+    border-color: rgba(16,185,129,0.2);
+}
+
+/* Chat messages */
+.chat-message-user {
+    background: rgba(59, 130, 246, 0.1);
+    border: 1px solid rgba(59, 130, 246, 0.2);
+    border-radius: 12px 12px 4px 12px;
+    padding: 12px 16px;
+    color: #E2E8F0;
+}
+
+.chat-message-ai {
+    background: rgba(15, 23, 42, 0.5);
+    border: 1px solid rgba(51, 65, 85, 0.4);
+    border-radius: 12px 12px 12px 4px;
+    padding: 12px 16px;
+    color: #CBD5E1;
+}
+
+/* Trial detail field */
+.trial-field {
+    padding: 12px 16px;
+    border-bottom: 1px solid rgba(51, 65, 85, 0.2);
+}
+
+.trial-field-label {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: #64748B;
+    margin-bottom: 4px;
+}
+
+.trial-field-value {
+    font-size: 14px;
+    color: #E2E8F0;
+    line-height: 1.5;
+}
+
+/* Loading shimmer */
+@keyframes shimmer {
+    0% { background-position: -200% 0; }
+    100% { background-position: 200% 0; }
+}
+
+.loading-shimmer {
+    background: linear-gradient(90deg, rgba(30,41,59,0.3) 25%, rgba(30,41,59,0.6) 50%, rgba(30,41,59,0.3) 75%);
+    background-size: 200% 100%;
+    animation: shimmer 1.5s infinite;
+    border-radius: 8px;
 }

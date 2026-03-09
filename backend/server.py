@@ -1,72 +1,530 @@
-from fastapi import FastAPI, APIRouter
+from fastapi import FastAPI, APIRouter, HTTPException, Query
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 import os
 import logging
-from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
 import uuid
+import httpx
+import json
+from pathlib import Path
+from pydantic import BaseModel, Field
+from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
-
+import xml.etree.ElementTree as ET
+from emergentintegrations.llm.chat import LlmChat, UserMessage
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-# MongoDB connection
 mongo_url = os.environ['MONGO_URL']
-client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+mongo_client = AsyncIOMotorClient(mongo_url)
+db = mongo_client[os.environ['DB_NAME']]
 
-# Create the main app without a prefix
 app = FastAPI()
-
-# Create a router with the /api prefix
 api_router = APIRouter(prefix="/api")
 
+EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY', '')
+LLM_API_KEY = os.environ.get('LLM_API_KEY', '')
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
+# ─── Models ───────────────────────────────────────────────────────────────────
 
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
-async def root():
-    return {"message": "Hello World"}
+class ChatMessage(BaseModel):
+    message: str
+    context: str = ""
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
+class TrialAnalyzeRequest(BaseModel):
+    nct_id: str
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
-    
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-    
-    return status_checks
+class GraphNodeCreate(BaseModel):
+    label: str
+    type: str = "biomarker"
+    properties: Dict[str, Any] = {}
 
-# Include the router in the main app
+class GraphEdgeCreate(BaseModel):
+    source: str
+    target: str
+    label: str = ""
+    type: str = "relationship"
+
+# ─── Helper: ClinicalTrials.gov field extraction ─────────────────────────────
+
+def extract_trial_fields(data, nct_id):
+    protocol = data.get("protocolSection", {})
+    id_mod = protocol.get("identificationModule", {})
+    status_mod = protocol.get("statusModule", {})
+    cond_mod = protocol.get("conditionsModule", {})
+    arms_mod = protocol.get("armsInterventionsModule", {})
+    design_mod = protocol.get("designModule", {})
+    sponsor_mod = protocol.get("sponsorCollaboratorsModule", {})
+    elig_mod = protocol.get("eligibilityModule", {})
+    outcomes_mod = protocol.get("outcomesModule", {})
+    desc_mod = protocol.get("descriptionModule", {})
+
+    arms = arms_mod.get("armGroups", [])
+    interventions = arms_mod.get("interventions", [])
+    exp_arms = [a for a in arms if a.get("type") == "EXPERIMENTAL"]
+    comp_arms = [a for a in arms if "COMPARATOR" in a.get("type", "")]
+
+    conditions = cond_mod.get("conditions", [])
+    phases = design_mod.get("phases", [])
+    primary_outcomes = outcomes_mod.get("primaryOutcomes", [])
+    secondary_outcomes = outcomes_mod.get("secondaryOutcomes", [])
+
+    enrollment_info = design_mod.get("enrollmentInfo", {})
+    enrollment = enrollment_info.get("count", 0) if enrollment_info else 0
+
+    is_oncology = any(
+        kw in c.lower() for c in conditions
+        for kw in ["cancer", "carcinoma", "tumor", "neoplasm", "lymphoma", "leukemia", "melanoma", "sarcoma"]
+    )
+
+    return {
+        "nct_id": nct_id,
+        "title": id_mod.get("briefTitle", ""),
+        "official_title": id_mod.get("officialTitle", ""),
+        "status": status_mod.get("overallStatus", ""),
+        "conditions": conditions,
+        "interventions": [i.get("name", "") for i in interventions],
+        "phase": ", ".join(phases),
+        "sponsor": sponsor_mod.get("leadSponsor", {}).get("name", ""),
+        "experimental": "; ".join([a.get("label", "") for a in exp_arms]),
+        "comparator": "; ".join([a.get("label", "") for a in comp_arms]),
+        "indication": ", ".join(conditions),
+        "stage": ", ".join(phases),
+        "indication_type": "Oncology" if is_oncology else "Other",
+        "line_of_therapy": "",
+        "population": elig_mod.get("eligibilityCriteria", "")[:1000],
+        "prior_exposure": "",
+        "biomarker": "",
+        "primary_outcome": "; ".join([o.get("measure", "") for o in primary_outcomes[:3]]),
+        "secondary_outcome": "; ".join([o.get("measure", "") for o in secondary_outcomes[:5]]),
+        "start_date": status_mod.get("startDateStruct", {}).get("date", ""),
+        "completion_date": status_mod.get("completionDateStruct", {}).get("date", ""),
+        "enrollment": enrollment,
+        "brief_summary": desc_mod.get("briefSummary", ""),
+        "eligibility_criteria": elig_mod.get("eligibilityCriteria", ""),
+    }
+
+# ─── Helper: PubMed XML parsing ──────────────────────────────────────────────
+
+def parse_pubmed_xml(xml_text):
+    articles = []
+    try:
+        root = ET.fromstring(xml_text)
+        for article_elem in root.findall(".//PubmedArticle"):
+            medline = article_elem.find("MedlineCitation")
+            if medline is None:
+                continue
+            pmid_elem = medline.find("PMID")
+            pmid = pmid_elem.text if pmid_elem is not None else ""
+            article = medline.find("Article")
+            if article is None:
+                continue
+
+            title_elem = article.find("ArticleTitle")
+            title = ""
+            if title_elem is not None:
+                title = "".join(title_elem.itertext())
+
+            abstract_parts = []
+            abstract_section = article.find(".//Abstract")
+            if abstract_section is not None:
+                for at in abstract_section.findall("AbstractText"):
+                    label = at.get("Label", "")
+                    text = "".join(at.itertext()) or ""
+                    if label:
+                        abstract_parts.append(f"{label}: {text}")
+                    else:
+                        abstract_parts.append(text)
+            abstract = " ".join(abstract_parts)
+
+            authors = []
+            author_list = article.find("AuthorList")
+            if author_list is not None:
+                for author in author_list.findall("Author")[:5]:
+                    last = author.find("LastName")
+                    first = author.find("ForeName")
+                    if last is not None:
+                        name = last.text
+                        if first is not None:
+                            name = f"{first.text} {name}"
+                        authors.append(name)
+
+            journal_elem = article.find(".//Journal/Title")
+            journal = journal_elem.text if journal_elem is not None else ""
+
+            pub_date_elem = article.find(".//PubDate")
+            pub_date = ""
+            if pub_date_elem is not None:
+                year = pub_date_elem.find("Year")
+                month = pub_date_elem.find("Month")
+                if year is not None:
+                    pub_date = year.text
+                    if month is not None:
+                        pub_date = f"{month.text} {pub_date}"
+
+            doi = ""
+            for eid in article_elem.findall(".//ArticleId"):
+                if eid.get("IdType") == "doi":
+                    doi = eid.text or ""
+                    break
+
+            articles.append({
+                "pmid": pmid, "title": title, "abstract": abstract,
+                "authors": authors, "journal": journal, "pub_date": pub_date, "doi": doi
+            })
+    except ET.ParseError as e:
+        logger.error(f"PubMed XML parse error: {e}")
+    return articles
+
+# ─── Helper: LLM Chat ────────────────────────────────────────────────────────
+
+def get_llm_chat(system_message, session_id=None):
+    chat = LlmChat(
+        api_key=EMERGENT_LLM_KEY,
+        session_id=session_id or str(uuid.uuid4()),
+        system_message=system_message
+    )
+    chat.with_model("anthropic", "claude-sonnet-4-5-20250929")
+    return chat
+
+# ─── Routes: Dashboard ───────────────────────────────────────────────────────
+
+@api_router.get("/dashboard/stats")
+async def get_dashboard_stats():
+    trials_count = await db.trials.count_documents({})
+    articles_count = await db.articles.count_documents({})
+    biomarkers_count = await db.knowledge_graph_nodes.count_documents({"type": "biomarker"})
+    graph_nodes = await db.knowledge_graph_nodes.count_documents({})
+    graph_edges = await db.knowledge_graph_edges.count_documents({})
+
+    recent_trials = await db.trials.find({}, {"_id": 0, "nct_id": 1, "title": 1, "status": 1, "indication_type": 1, "sponsor": 1, "phase": 1}).sort("created_at", -1).limit(5).to_list(5)
+
+    return {
+        "trials_analyzed": trials_count,
+        "articles_scanned": articles_count,
+        "biomarkers_tracked": biomarkers_count,
+        "graph_nodes": graph_nodes,
+        "graph_edges": graph_edges,
+        "recent_trials": recent_trials,
+        "therapeutic_areas": {
+            "oncology": await db.trials.count_documents({"indication_type": "Oncology"}),
+            "neuroscience": await db.trials.count_documents({"indication_type": "Neuroscience"}),
+            "rare_disease": await db.trials.count_documents({"indication_type": "Rare Disease"}),
+            "immunology": await db.trials.count_documents({"indication_type": "Immunology"}),
+        }
+    }
+
+# ─── Routes: Clinical Trials ─────────────────────────────────────────────────
+
+@api_router.get("/trials/search")
+async def search_trials(query: str = Query("biomarker"), page_size: int = Query(10)):
+    try:
+        async with httpx.AsyncClient() as hc:
+            response = await hc.get(
+                "https://clinicaltrials.gov/api/v2/studies",
+                params={"query.term": query, "pageSize": page_size, "format": "json"},
+                timeout=30.0
+            )
+            if response.status_code != 200:
+                raise HTTPException(status_code=response.status_code, detail="ClinicalTrials.gov API error")
+
+            data = response.json()
+            studies = data.get("studies", [])
+            results = []
+            for study in studies:
+                protocol = study.get("protocolSection", {})
+                id_mod = protocol.get("identificationModule", {})
+                status_mod = protocol.get("statusModule", {})
+                cond_mod = protocol.get("conditionsModule", {})
+                arms_mod = protocol.get("armsInterventionsModule", {})
+                design_mod = protocol.get("designModule", {})
+                sponsor_mod = protocol.get("sponsorCollaboratorsModule", {})
+                results.append({
+                    "nct_id": id_mod.get("nctId", ""),
+                    "title": id_mod.get("briefTitle", ""),
+                    "status": status_mod.get("overallStatus", ""),
+                    "conditions": cond_mod.get("conditions", []),
+                    "interventions": [i.get("name", "") for i in arms_mod.get("interventions", [])],
+                    "phase": ", ".join(design_mod.get("phases", [])),
+                    "sponsor": sponsor_mod.get("leadSponsor", {}).get("name", ""),
+                })
+            return {"results": results, "total": data.get("totalCount", 0)}
+    except httpx.HTTPError as e:
+        logger.error(f"ClinicalTrials.gov API error: {e}")
+        raise HTTPException(status_code=502, detail="Failed to reach ClinicalTrials.gov")
+
+@api_router.get("/trials/{nct_id}")
+async def get_trial_detail(nct_id: str):
+    cached = await db.trials.find_one({"nct_id": nct_id}, {"_id": 0})
+    if cached:
+        return cached
+
+    try:
+        async with httpx.AsyncClient() as hc:
+            response = await hc.get(
+                f"https://clinicaltrials.gov/api/v2/studies/{nct_id}",
+                params={"format": "json"},
+                timeout=30.0
+            )
+            if response.status_code != 200:
+                raise HTTPException(status_code=404, detail="Trial not found")
+
+            data = response.json()
+            trial = extract_trial_fields(data, nct_id)
+            trial["created_at"] = datetime.now(timezone.utc).isoformat()
+
+            await db.trials.insert_one({**trial})
+            return trial
+    except httpx.HTTPError as e:
+        logger.error(f"ClinicalTrials.gov fetch error: {e}")
+        raise HTTPException(status_code=502, detail="Failed to fetch trial")
+
+@api_router.post("/trials/{nct_id}/analyze")
+async def analyze_trial(nct_id: str):
+    trial = await db.trials.find_one({"nct_id": nct_id}, {"_id": 0})
+    if not trial:
+        raise HTTPException(status_code=404, detail="Trial not found. Fetch it first.")
+
+    try:
+        chat = get_llm_chat(
+            "You are a clinical trial biomarker analyst. Analyze the provided clinical trial and extract structured biomarker intelligence including: biomarkers used/measured, line of therapy, prior exposure requirements, key biomarker-drug relationships, diagnostic feasibility. Be concise and structured."
+        )
+        safe_trial = {k: v for k, v in trial.items() if k not in ["_id", "eligibility_criteria"]}
+        trial_text = json.dumps(safe_trial, indent=2, default=str)
+        user_message = UserMessage(text=f"Analyze this clinical trial for biomarker intelligence:\n\n{trial_text}")
+        response = await chat.send_message(user_message)
+
+        # Update trial with AI fields
+        update_fields = {"ai_analysis": response, "analyzed_at": datetime.now(timezone.utc).isoformat()}
+        await db.trials.update_one({"nct_id": nct_id}, {"$set": update_fields})
+
+        return {"nct_id": nct_id, "analysis": response}
+    except Exception as e:
+        logger.error(f"Trial analysis error: {e}")
+        raise HTTPException(status_code=500, detail=f"AI analysis failed: {str(e)}")
+
+# ─── Routes: PubMed ──────────────────────────────────────────────────────────
+
+@api_router.get("/pubmed/search")
+async def search_pubmed(query: str = Query("biomarker"), max_results: int = Query(20)):
+    try:
+        async with httpx.AsyncClient() as hc:
+            search_resp = await hc.get(
+                "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
+                params={"db": "pubmed", "term": query, "retmax": max_results, "retmode": "json", "sort": "date"},
+                timeout=30.0
+            )
+            search_data = search_resp.json()
+            pmids = search_data.get("esearchresult", {}).get("idlist", [])
+            total = int(search_data.get("esearchresult", {}).get("count", 0))
+
+            if not pmids:
+                return {"results": [], "total": 0}
+
+            fetch_resp = await hc.get(
+                "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
+                params={"db": "pubmed", "id": ",".join(pmids), "retmode": "xml", "rettype": "abstract"},
+                timeout=30.0
+            )
+            articles = parse_pubmed_xml(fetch_resp.text)
+
+            # Cache articles
+            for article in articles:
+                existing = await db.articles.find_one({"pmid": article["pmid"]})
+                if not existing:
+                    article["created_at"] = datetime.now(timezone.utc).isoformat()
+                    await db.articles.insert_one({**article})
+
+            return {"results": articles, "total": total}
+    except Exception as e:
+        logger.error(f"PubMed search error: {e}")
+        raise HTTPException(status_code=502, detail="Failed to search PubMed")
+
+# ─── Routes: Knowledge Graph ─────────────────────────────────────────────────
+
+@api_router.get("/knowledge-graph")
+async def get_knowledge_graph():
+    nodes = await db.knowledge_graph_nodes.find({}, {"_id": 0}).to_list(1000)
+    edges = await db.knowledge_graph_edges.find({}, {"_id": 0}).to_list(5000)
+    return {"nodes": nodes, "edges": edges}
+
+@api_router.post("/knowledge-graph/node")
+async def add_graph_node(node: GraphNodeCreate):
+    doc = {
+        "id": str(uuid.uuid4()),
+        "label": node.label,
+        "type": node.type,
+        "properties": node.properties,
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    await db.knowledge_graph_nodes.insert_one({**doc})
+    return doc
+
+@api_router.post("/knowledge-graph/edge")
+async def add_graph_edge(edge: GraphEdgeCreate):
+    doc = {
+        "id": str(uuid.uuid4()),
+        "source": edge.source,
+        "target": edge.target,
+        "label": edge.label,
+        "type": edge.type,
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    await db.knowledge_graph_edges.insert_one({**doc})
+    return doc
+
+# ─── Routes: AI Agent Chat ───────────────────────────────────────────────────
+
+@api_router.post("/agent/chat")
+async def agent_chat(msg: ChatMessage):
+    try:
+        chat = get_llm_chat(
+            """You are a Biomarker Intelligence Agent for precision medicine strategy. You specialize in:
+- Oncology, Neuroscience, Rare Disease, and Immunology biomarkers
+- Drug-biomarker relationships and companion diagnostics
+- Clinical trial biomarker endpoints and patient selection markers
+- Diagnostic technologies and testing platforms
+- Competitive intelligence in precision medicine
+
+Provide evidence-based, concise analysis. Reference specific biomarkers, drugs, and trials when relevant. Format responses with clear sections and bullet points."""
+        )
+        context_prefix = f"Context: {msg.context}\n\n" if msg.context else ""
+        user_message = UserMessage(text=f"{context_prefix}{msg.message}")
+        response = await chat.send_message(user_message)
+        return {"response": response, "sources": []}
+    except Exception as e:
+        logger.error(f"AI chat error: {e}")
+        raise HTTPException(status_code=500, detail=f"AI agent error: {str(e)}")
+
+# ─── Routes: Data Sources ────────────────────────────────────────────────────
+
+@api_router.get("/data-sources")
+async def get_data_sources():
+    now = datetime.now(timezone.utc).isoformat()
+    return {
+        "sources": [
+            {"name": "ClinicalTrials.gov", "type": "clinical_trials", "status": "active", "description": "US clinical trials registry - real-time search", "last_scan": now, "records": await db.trials.count_documents({})},
+            {"name": "PubMed", "type": "literature", "status": "active", "description": "Biomedical literature database - real-time search", "last_scan": now, "records": await db.articles.count_documents({})},
+            {"name": "Diagnostics Database", "type": "diagnostics", "status": "planned", "description": "Biomarker testing technologies & CDx partnerships", "last_scan": None, "records": 0},
+            {"name": "Competitive Intelligence", "type": "competitive", "status": "planned", "description": "Competitor biomarker strategies & CDx partnerships", "last_scan": None, "records": 0},
+            {"name": "News & Conferences", "type": "news", "status": "planned", "description": "ASCO, AACR abstracts, press releases", "last_scan": None, "records": 0},
+            {"name": "Internal Data", "type": "internal", "status": "planned", "description": "Trial data, translational research datasets", "last_scan": None, "records": 0},
+        ]
+    }
+
+# ─── Seed Demo Data ──────────────────────────────────────────────────────────
+
+async def seed_demo_data():
+    existing = await db.trials.find_one({"nct_id": "NCT04165317"})
+    if existing:
+        logger.info("Demo data already exists")
+        return
+
+    logger.info("Seeding demo data...")
+
+    demo_trial = {
+        "nct_id": "NCT04165317",
+        "title": "A Study of Sasanlimab in People With Non-muscle Invasive Bladder Cancer",
+        "official_title": "CREST: A Phase 3, Randomized, Open Label Study to Evaluate the Efficacy and Safety of PF-06801591 (Sasanlimab) in Combination With Bacillus Calmette-Guerin (BCG) in Participants With High-Risk Non-Muscle Invasive Bladder Cancer",
+        "status": "COMPLETED",
+        "conditions": ["Non-muscle Invasive Bladder Cancer", "Bladder Neoplasm", "Urothelial Carcinoma"],
+        "interventions": ["Sasanlimab (PF-06801591)", "Bacillus Calmette-Guerin (BCG)"],
+        "phase": "PHASE3",
+        "sponsor": "Pfizer",
+        "experimental": "Sasanlimab (PF-06801591) + BCG induction and maintenance; Sasanlimab + BCG induction only; Sasanlimab monotherapy (BCG Unresponsive CIS); Sasanlimab monotherapy (BCG Unresponsive NMIBC)",
+        "comparator": "BCG induction and maintenance (standard of care)",
+        "indication": "Non-Muscle Invasive Bladder Cancer (NMIBC) - High Risk",
+        "stage": "Phase 3",
+        "indication_type": "Oncology",
+        "line_of_therapy": "First-line (BCG-naive, Cohort A); BCG-unresponsive setting (Cohorts B1/B2)",
+        "population": "Adults 18+ with histologically confirmed high-risk non-muscle invasive transitional cell carcinoma (TCC) of the urothelium. Complete resection of all Ta/T1 papillary disease required. Refused or ineligible for radical cystectomy (Cohorts B1/B2).",
+        "prior_exposure": "Cohort A: BCG-naive (no intravesical BCG within 2 years). Cohorts B1/B2: BCG-unresponsive, completed adequate BCG therapy. No prior anti-PD-1/PD-L1/CTLA-4 therapy allowed.",
+        "biomarker": "PD-L1 expression (IHC): High >=25% tumor cells or immune cells; Low <25%. PD-1 pathway as drug target.",
+        "primary_outcome": "Event Free Survival (EFS) - Arm A vs Arm C: time from randomization to recurrence of high-grade disease, progression, persistence of CIS, or death",
+        "secondary_outcome": "EFS Arm B vs C; Overall Survival (OS) Arms A/B vs C; Complete Response rate (CIS participants); Duration of CR; Time to Recurrence of Low-Grade Disease; Time to Cystectomy; Disease Specific Survival; Safety (TEAEs); QoL (EORTC QLQ-C30, NMIBC24)",
+        "start_date": "2020-02",
+        "completion_date": "2025-07",
+        "enrollment": 1000,
+        "brief_summary": "This is a Phase 3, randomized, open-label study evaluating the efficacy and safety of sasanlimab (PF-06801591), an anti-PD-1 monoclonal antibody, in combination with BCG for patients with high-risk non-muscle invasive bladder cancer.",
+        "eligibility_criteria": "Inclusion: Histological confirmed high-risk NMIBC (TCC), complete resection of Ta/T1, second TURBT if indicated. Exclusion: Muscle-invasive disease, prior anti-PD-1/PD-L1 therapy, prior radiation to bladder.",
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    await db.trials.insert_one({**demo_trial})
+
+    nodes = [
+        {"id": "n1", "label": "Sasanlimab", "type": "drug", "properties": {"mechanism": "Anti-PD-1 mAb", "sponsor": "Pfizer", "other_name": "PF-06801591"}},
+        {"id": "n2", "label": "PD-L1", "type": "biomarker", "properties": {"category": "Immune Checkpoint", "testing": "IHC", "full_name": "Programmed Death-Ligand 1"}},
+        {"id": "n3", "label": "PD-1", "type": "biomarker", "properties": {"category": "Immune Checkpoint", "full_name": "Programmed Cell Death Protein 1"}},
+        {"id": "n4", "label": "NMIBC", "type": "disease", "properties": {"area": "Oncology", "full_name": "Non-Muscle Invasive Bladder Cancer"}},
+        {"id": "n5", "label": "BCG", "type": "drug", "properties": {"mechanism": "Immunostimulant", "type": "Bacillus Calmette-Guerin"}},
+        {"id": "n6", "label": "Bladder Cancer", "type": "disease", "properties": {"area": "Oncology", "icd": "C67"}},
+        {"id": "n7", "label": "EFS", "type": "endpoint", "properties": {"type": "Primary", "full_name": "Event Free Survival"}},
+        {"id": "n8", "label": "OS", "type": "endpoint", "properties": {"type": "Secondary", "full_name": "Overall Survival"}},
+        {"id": "n9", "label": "NCT04165317", "type": "trial", "properties": {"phase": "Phase 3", "sponsor": "Pfizer", "status": "Completed", "name": "CREST"}},
+        {"id": "n10", "label": "EGFR", "type": "biomarker", "properties": {"category": "Growth Factor Receptor", "testing": "IHC/FISH"}},
+        {"id": "n11", "label": "NSCLC", "type": "disease", "properties": {"area": "Oncology", "full_name": "Non-Small Cell Lung Cancer"}},
+        {"id": "n12", "label": "Pembrolizumab", "type": "drug", "properties": {"mechanism": "Anti-PD-1 mAb", "sponsor": "Merck"}},
+        {"id": "n13", "label": "TMB", "type": "biomarker", "properties": {"category": "Genomic", "full_name": "Tumor Mutational Burden", "testing": "NGS"}},
+        {"id": "n14", "label": "HER2", "type": "biomarker", "properties": {"category": "Growth Factor Receptor", "testing": "IHC/FISH"}},
+        {"id": "n15", "label": "Breast Cancer", "type": "disease", "properties": {"area": "Oncology"}},
+        {"id": "n16", "label": "Trastuzumab", "type": "drug", "properties": {"mechanism": "Anti-HER2 mAb", "sponsor": "Roche"}},
+        {"id": "n17", "label": "BRCA1/2", "type": "biomarker", "properties": {"category": "Genomic", "testing": "NGS"}},
+        {"id": "n18", "label": "MSI-H", "type": "biomarker", "properties": {"category": "Genomic", "full_name": "Microsatellite Instability-High", "testing": "IHC/PCR"}},
+        {"id": "n19", "label": "CRC", "type": "disease", "properties": {"area": "Oncology", "full_name": "Colorectal Cancer"}},
+        {"id": "n20", "label": "Nivolumab", "type": "drug", "properties": {"mechanism": "Anti-PD-1 mAb", "sponsor": "BMS"}},
+        {"id": "n21", "label": "ALK", "type": "biomarker", "properties": {"category": "Kinase Fusion", "testing": "FISH/IHC/NGS"}},
+        {"id": "n22", "label": "Crizotinib", "type": "drug", "properties": {"mechanism": "ALK/ROS1 inhibitor", "sponsor": "Pfizer"}},
+        {"id": "n23", "label": "KRAS G12C", "type": "biomarker", "properties": {"category": "Genomic Mutation", "testing": "NGS/PCR"}},
+        {"id": "n24", "label": "Sotorasib", "type": "drug", "properties": {"mechanism": "KRAS G12C inhibitor", "sponsor": "Amgen"}},
+    ]
+
+    edges = [
+        {"id": "e1", "source": "n1", "target": "n3", "label": "targets", "type": "mechanism"},
+        {"id": "e2", "source": "n3", "target": "n2", "label": "interacts with", "type": "biological"},
+        {"id": "e3", "source": "n1", "target": "n4", "label": "treats", "type": "therapeutic"},
+        {"id": "e4", "source": "n5", "target": "n4", "label": "treats", "type": "therapeutic"},
+        {"id": "e5", "source": "n4", "target": "n6", "label": "subtype of", "type": "classification"},
+        {"id": "e6", "source": "n9", "target": "n1", "label": "tests", "type": "trial"},
+        {"id": "e7", "source": "n9", "target": "n5", "label": "tests", "type": "trial"},
+        {"id": "e8", "source": "n9", "target": "n7", "label": "measures", "type": "trial"},
+        {"id": "e9", "source": "n9", "target": "n8", "label": "measures", "type": "trial"},
+        {"id": "e10", "source": "n2", "target": "n9", "label": "biomarker in", "type": "biomarker"},
+        {"id": "e11", "source": "n12", "target": "n3", "label": "targets", "type": "mechanism"},
+        {"id": "e12", "source": "n12", "target": "n11", "label": "treats", "type": "therapeutic"},
+        {"id": "e13", "source": "n10", "target": "n11", "label": "biomarker for", "type": "biomarker"},
+        {"id": "e14", "source": "n2", "target": "n11", "label": "biomarker for", "type": "biomarker"},
+        {"id": "e15", "source": "n13", "target": "n12", "label": "predicts response", "type": "predictive"},
+        {"id": "e16", "source": "n16", "target": "n14", "label": "targets", "type": "mechanism"},
+        {"id": "e17", "source": "n16", "target": "n15", "label": "treats", "type": "therapeutic"},
+        {"id": "e18", "source": "n14", "target": "n15", "label": "biomarker for", "type": "biomarker"},
+        {"id": "e19", "source": "n17", "target": "n15", "label": "biomarker for", "type": "biomarker"},
+        {"id": "e20", "source": "n18", "target": "n19", "label": "biomarker for", "type": "biomarker"},
+        {"id": "e21", "source": "n20", "target": "n3", "label": "targets", "type": "mechanism"},
+        {"id": "e22", "source": "n20", "target": "n19", "label": "treats", "type": "therapeutic"},
+        {"id": "e23", "source": "n18", "target": "n20", "label": "predicts response", "type": "predictive"},
+        {"id": "e24", "source": "n21", "target": "n11", "label": "biomarker for", "type": "biomarker"},
+        {"id": "e25", "source": "n22", "target": "n21", "label": "targets", "type": "mechanism"},
+        {"id": "e26", "source": "n23", "target": "n11", "label": "biomarker for", "type": "biomarker"},
+        {"id": "e27", "source": "n24", "target": "n23", "label": "targets", "type": "mechanism"},
+        {"id": "e28", "source": "n13", "target": "n20", "label": "predicts response", "type": "predictive"},
+    ]
+
+    for node in nodes:
+        node["created_at"] = datetime.now(timezone.utc).isoformat()
+        await db.knowledge_graph_nodes.insert_one({**node})
+    for edge in edges:
+        edge["created_at"] = datetime.now(timezone.utc).isoformat()
+        await db.knowledge_graph_edges.insert_one({**edge})
+
+    logger.info("Demo data seeded successfully")
+
+# ─── App Config ───────────────────────────────────────────────────────────────
+
 app.include_router(api_router)
 
 app.add_middleware(
@@ -77,13 +535,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
+@app.on_event("startup")
+async def startup_event():
+    await seed_demo_data()
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
-    client.close()
+    mongo_client.close()
