@@ -73,3 +73,15 @@ Build an AI agent that continuously hunts for biomarker intelligence across inte
 3. Add competitive intelligence scanning
 4. Implement export/reporting functionality
 5. Add biomarker landscape map visualization
+
+## Iteration 2 Updates (March 9, 2026)
+- Renamed BiomarkerIQ → HELIX
+- Changed from dark theme to light clinical theme (white/light grey backgrounds, clinical blue accents)
+- Added a transformer architecture table showing all 6 data source transformers:
+  - PubMed → PubMed BERT (Active)
+  - ClinicalTrials.gov → BioClinical BERT (Active)
+  - Internal data APIs → BioClinical BERT (Mock)
+  - Diagnostic DB → SAP BERT (Mock)
+  - Conferences → SEI BERT/BIO GPT (Mock)
+  - News/Press Releases → DeBERTa-V3/LongFormer (Mock)
+- Test results: Backend 100% (22/22), Frontend 100%
