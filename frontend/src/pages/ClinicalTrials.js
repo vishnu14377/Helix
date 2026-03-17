@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
 import axios from "axios";
-import { Search, ExternalLink, ChevronRight, X, Loader2, FlaskConical, Sparkles, Cpu, Dna } from "lucide-react";
+import { Search, ExternalLink, ChevronRight, X, Loader2, FlaskConical, Sparkles, Cpu, Dna, Share2 } from "lucide-react";
 import { ScrollArea } from "@/components/ui/scroll-area";
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
@@ -126,7 +126,7 @@ const BERTResultPanel = ({ result }) => {
   );
 };
 
-const TrialDetail = ({ trial, onClose, onAnalyze, analyzing, onBertProcess, bertProcessing, bertResult }) => (
+const TrialDetail = ({ trial, onClose, onAnalyze, analyzing, onBertProcess, bertProcessing, bertResult, onBuildKG, buildingKG, kgResult }) => (
   <div className="fixed inset-0 z-50 flex" data-testid="trial-detail-panel">
     <div className="absolute inset-0 bg-black/20 backdrop-blur-sm" onClick={onClose} />
     <div className="relative ml-auto w-full max-w-2xl bg-white border-l border-slate-200 overflow-hidden flex flex-col animate-fade-in-up shadow-2xl" style={{ animationDuration: "0.25s" }}>
@@ -179,10 +179,46 @@ const TrialDetail = ({ trial, onClose, onAnalyze, analyzing, onBertProcess, bert
               {analyzing ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
               {analyzing ? "Analyzing..." : "AI Analyze (Claude)"}
             </button>
+            <button
+              data-testid="build-kg-btn"
+              onClick={onBuildKG}
+              disabled={buildingKG}
+              className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium transition-all"
+              style={{ background: "#ECFDF5", color: "#059669", border: "1px solid #A7F3D0" }}
+            >
+              {buildingKG ? <Loader2 size={12} className="animate-spin" /> : <Share2 size={12} />}
+              {buildingKG ? "Building KG..." : "Build Knowledge Graph"}
+            </button>
           </div>
 
           {/* BERT Results */}
           {bertResult && <BERTResultPanel result={bertResult} />}
+
+          {/* KG Build Result */}
+          {kgResult && (
+            <div className="px-6 py-4 border-b border-slate-100" data-testid="kg-result-panel">
+              <div className="flex items-center gap-2 mb-2">
+                <Share2 size={14} className="text-emerald-600" />
+                <span className="mono-label" style={{ color: "#059669" }}>Knowledge Graph Built</span>
+              </div>
+              <div className="flex items-center gap-4 text-sm">
+                <span className="text-slate-600"><span className="font-semibold text-emerald-700">{kgResult.nodes_created}</span> nodes</span>
+                <span className="text-slate-600"><span className="font-semibold text-emerald-700">{kgResult.edges_created}</span> edges</span>
+              </div>
+              {kgResult.entities?.nodes && (
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {kgResult.entities.nodes.slice(0, 15).map((n, i) => {
+                    const colors = { drug: "#1D4ED8", biomarker: "#0891B2", disease: "#DC2626", endpoint: "#059669", trial: "#7C3AED", mechanism: "#D97706", drug_class: "#6366F1" };
+                    return (
+                      <span key={i} style={{ display: "inline-flex", padding: "2px 8px", borderRadius: 9999, fontSize: 11, fontWeight: 600, color: colors[n.type] || "#64748B", background: `${colors[n.type] || "#64748B"}10`, border: `1px solid ${colors[n.type] || "#64748B"}30` }}>
+                        {n.label}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Extracted Fields */}
           <div className="px-6 py-3 border-b border-slate-100">
@@ -227,6 +263,8 @@ export default function ClinicalTrials() {
   const [analyzing, setAnalyzing] = useState(false);
   const [bertProcessing, setBertProcessing] = useState(false);
   const [bertResult, setBertResult] = useState(null);
+  const [buildingKG, setBuildingKG] = useState(false);
+  const [kgResult, setKgResult] = useState(null);
   const [demoTrial, setDemoTrial] = useState(null);
 
   useEffect(() => {
@@ -259,6 +297,7 @@ export default function ClinicalTrials() {
   const openTrial = async (nctId) => {
     setLoadingDetail(true);
     setBertResult(null);
+    setKgResult(null);
     try {
       const res = await axios.get(`${API}/trials/${nctId}`);
       setSelectedTrial(res.data);
@@ -292,6 +331,19 @@ export default function ClinicalTrials() {
       console.error("BERT processing error:", e);
     } finally {
       setBertProcessing(false);
+    }
+  };
+
+  const buildKG = async () => {
+    if (!selectedTrial) return;
+    setBuildingKG(true);
+    try {
+      const res = await axios.post(`${API}/trials/${selectedTrial.nct_id}/build-kg`);
+      setKgResult(res.data);
+    } catch (e) {
+      console.error("KG build error:", e);
+    } finally {
+      setBuildingKG(false);
     }
   };
 
@@ -388,12 +440,15 @@ export default function ClinicalTrials() {
       {selectedTrial && (
         <TrialDetail
           trial={selectedTrial}
-          onClose={() => { setSelectedTrial(null); setBertResult(null); }}
+          onClose={() => { setSelectedTrial(null); setBertResult(null); setKgResult(null); }}
           onAnalyze={analyzeTrial}
           analyzing={analyzing}
           onBertProcess={processBert}
           bertProcessing={bertProcessing}
           bertResult={bertResult}
+          onBuildKG={buildKG}
+          buildingKG={buildingKG}
+          kgResult={kgResult}
         />
       )}
     </div>

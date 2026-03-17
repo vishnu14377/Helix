@@ -1,6 +1,6 @@
 import { useState } from "react";
 import axios from "axios";
-import { Search, BookOpen, ExternalLink, Loader2, Users, Calendar, Cpu, ChevronDown, ChevronUp } from "lucide-react";
+import { Search, BookOpen, ExternalLink, Loader2, Users, Calendar, Cpu, ChevronDown, ChevronUp, Share2 } from "lucide-react";
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
@@ -93,6 +93,8 @@ const ArticleCard = ({ article, index }) => {
   const [bertResult, setBertResult] = useState(null);
   const [processing, setProcessing] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [buildingKG, setBuildingKG] = useState(false);
+  const [kgDone, setKgDone] = useState(false);
 
   const processWithBert = async (e) => {
     e.stopPropagation();
@@ -105,6 +107,19 @@ const ArticleCard = ({ article, index }) => {
       console.error("BERT processing error:", e);
     } finally {
       setProcessing(false);
+    }
+  };
+
+  const buildKG = async (e) => {
+    e.stopPropagation();
+    setBuildingKG(true);
+    try {
+      await axios.post(`${API}/pubmed/${article.pmid}/build-kg`);
+      setKgDone(true);
+    } catch (e) {
+      console.error("KG build error:", e);
+    } finally {
+      setBuildingKG(false);
     }
   };
 
@@ -143,6 +158,16 @@ const ArticleCard = ({ article, index }) => {
             >
               {processing ? <Loader2 size={10} className="animate-spin" /> : <Cpu size={10} />}
               {processing ? "Processing..." : "PubMed BERT"}
+            </button>
+            <button
+              data-testid={`build-kg-article-${article.pmid}`}
+              onClick={buildKG}
+              disabled={buildingKG || kgDone}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all"
+              style={{ background: kgDone ? "#ECFDF5" : "#F0FDF4", color: "#059669", border: `1px solid ${kgDone ? "#6EE7B7" : "#A7F3D0"}` }}
+            >
+              {buildingKG ? <Loader2 size={10} className="animate-spin" /> : <Share2 size={10} />}
+              {buildingKG ? "Building..." : kgDone ? "KG Built" : "Build KG"}
             </button>
             {bertResult && (
               <button

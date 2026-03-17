@@ -472,6 +472,197 @@ async def add_graph_edge(edge: GraphEdgeCreate):
     await db.knowledge_graph_edges.insert_one({**doc})
     return doc
 
+# ─── Helper: KG node upsert (find or create by label+type) ──────────────────
+
+async def _find_or_create_node(label: str, node_type: str, properties: dict = None):
+    existing = await db.knowledge_graph_nodes.find_one(
+        {"label": label, "type": node_type}, {"_id": 0}
+    )
+    if existing:
+        return existing["id"]
+    node_id = str(uuid.uuid4())[:8]
+    doc = {
+        "id": node_id,
+        "label": label,
+        "type": node_type,
+        "properties": properties or {},
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    await db.knowledge_graph_nodes.insert_one({**doc})
+    return node_id
+
+async def _create_edge_if_missing(source: str, target: str, label: str, edge_type: str):
+    existing = await db.knowledge_graph_edges.find_one(
+        {"source": source, "target": target, "label": label}, {"_id": 0}
+    )
+    if existing:
+        return
+    doc = {
+        "id": str(uuid.uuid4())[:8],
+        "source": source,
+        "target": target,
+        "label": label,
+        "type": edge_type,
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    await db.knowledge_graph_edges.insert_one({**doc})
+
+# ─── Routes: Auto-Build KG from Trial ────────────────────────────────────────
+
+@api_router.post("/trials/{nct_id}/build-kg")
+async def build_trial_kg(nct_id: str):
+    """Extract entities from a trial and build knowledge graph nodes/edges."""
+    trial = await db.trials.find_one({"nct_id": nct_id}, {"_id": 0})
+    if not trial:
+        raise HTTPException(status_code=404, detail="Trial not found. Fetch it first.")
+
+    try:
+        chat = get_llm_chat(
+            """You are a biomedical knowledge graph entity extractor. Given a clinical trial, extract ALL entities and relationships.
+Return ONLY valid JSON with this exact structure (no markdown, no explanation):
+{
+  "nodes": [
+    {"label": "...", "type": "drug|biomarker|disease|endpoint|mechanism|drug_class|trial", "properties": {"key": "value"}}
+  ],
+  "edges": [
+    {"source_label": "...", "target_label": "...", "label": "targets|treats|biomarker_for|measures|tested_in|subtype_of|predicts_response|mechanism_of|prior_therapy|comparator_in", "type": "mechanism|therapeutic|biomarker|trial|classification|predictive"}
+  ]
+}
+Extract: all drugs (experimental+comparator), biomarkers (PD-L1, BCMA, CD38, MRD etc.), diseases, endpoints (ORR, PFS, OS etc.), drug classes (PI, IMiD etc.), mechanisms of action. Include the trial itself as a node. Be thorough - extract every relevant biomedical entity mentioned."""
+        )
+        safe_trial = {k: v for k, v in trial.items() if k not in ["_id", "eligibility_criteria", "population"]}
+        trial_text = json.dumps(safe_trial, indent=2, default=str)
+        user_message = UserMessage(text=f"Extract knowledge graph entities from this clinical trial:\n\n{trial_text}")
+        response = await chat.send_message(user_message)
+
+        # Parse LLM response - handle markdown code blocks
+        clean = response.strip()
+        if clean.startswith("```"):
+            clean = clean.split("\n", 1)[1] if "\n" in clean else clean[3:]
+            if clean.endswith("```"):
+                clean = clean[:-3]
+            clean = clean.strip()
+            if clean.startswith("json"):
+                clean = clean[4:].strip()
+
+        kg_data = json.loads(clean)
+
+        nodes_created = 0
+        edges_created = 0
+        node_id_map = {}
+
+        # Create nodes
+        for node in kg_data.get("nodes", []):
+            label = node.get("label", "").strip()
+            ntype = node.get("type", "biomarker").strip()
+            props = node.get("properties", {})
+            if not label:
+                continue
+            node_id = await _find_or_create_node(label, ntype, props)
+            node_id_map[label] = node_id
+            nodes_created += 1
+
+        # Create edges
+        for edge in kg_data.get("edges", []):
+            src_label = edge.get("source_label", "").strip()
+            tgt_label = edge.get("target_label", "").strip()
+            elabel = edge.get("label", "related_to")
+            etype = edge.get("type", "relationship")
+            src_id = node_id_map.get(src_label)
+            tgt_id = node_id_map.get(tgt_label)
+            if src_id and tgt_id:
+                await _create_edge_if_missing(src_id, tgt_id, elabel, etype)
+                edges_created += 1
+
+        return {
+            "nct_id": nct_id,
+            "nodes_created": nodes_created,
+            "edges_created": edges_created,
+            "entities": kg_data
+        }
+    except json.JSONDecodeError as e:
+        logger.error(f"KG build JSON parse error: {e}, raw response: {response[:500]}")
+        raise HTTPException(status_code=500, detail=f"Failed to parse LLM response as JSON: {str(e)}")
+    except Exception as e:
+        logger.error(f"KG build error: {e}")
+        raise HTTPException(status_code=500, detail=f"KG build failed: {str(e)}")
+
+# ─── Routes: Auto-Build KG from PubMed Article ──────────────────────────────
+
+@api_router.post("/pubmed/{pmid}/build-kg")
+async def build_pubmed_kg(pmid: str):
+    """Extract entities from a PubMed article and build knowledge graph nodes/edges."""
+    article = await db.articles.find_one({"pmid": pmid}, {"_id": 0})
+    if not article:
+        raise HTTPException(status_code=404, detail="Article not found. Search PubMed first.")
+
+    try:
+        chat = get_llm_chat(
+            """You are a biomedical knowledge graph entity extractor. Given a PubMed article title and abstract, extract ALL biomedical entities and relationships.
+Return ONLY valid JSON with this exact structure (no markdown, no explanation):
+{
+  "nodes": [
+    {"label": "...", "type": "drug|biomarker|disease|endpoint|mechanism|drug_class|article", "properties": {"key": "value"}}
+  ],
+  "edges": [
+    {"source_label": "...", "target_label": "...", "label": "targets|treats|biomarker_for|measures|tested_in|subtype_of|predicts_response|mechanism_of|reported_in|studied_in", "type": "mechanism|therapeutic|biomarker|literature|classification|predictive"}
+  ]
+}
+Extract: drugs, biomarkers, diseases, endpoints, mechanisms. Include the article itself as an "article" node. Be thorough."""
+        )
+        text = f"Title: {article.get('title', '')}\n\nAbstract: {article.get('abstract', '')}\n\nJournal: {article.get('journal', '')}"
+        user_message = UserMessage(text=f"Extract knowledge graph entities from this article:\n\n{text}")
+        response = await chat.send_message(user_message)
+
+        clean = response.strip()
+        if clean.startswith("```"):
+            clean = clean.split("\n", 1)[1] if "\n" in clean else clean[3:]
+            if clean.endswith("```"):
+                clean = clean[:-3]
+            clean = clean.strip()
+            if clean.startswith("json"):
+                clean = clean[4:].strip()
+
+        kg_data = json.loads(clean)
+
+        nodes_created = 0
+        edges_created = 0
+        node_id_map = {}
+
+        for node in kg_data.get("nodes", []):
+            label = node.get("label", "").strip()
+            ntype = node.get("type", "biomarker").strip()
+            props = node.get("properties", {})
+            if not label:
+                continue
+            node_id = await _find_or_create_node(label, ntype, props)
+            node_id_map[label] = node_id
+            nodes_created += 1
+
+        for edge in kg_data.get("edges", []):
+            src_label = edge.get("source_label", "").strip()
+            tgt_label = edge.get("target_label", "").strip()
+            elabel = edge.get("label", "related_to")
+            etype = edge.get("type", "relationship")
+            src_id = node_id_map.get(src_label)
+            tgt_id = node_id_map.get(tgt_label)
+            if src_id and tgt_id:
+                await _create_edge_if_missing(src_id, tgt_id, elabel, etype)
+                edges_created += 1
+
+        return {
+            "pmid": pmid,
+            "nodes_created": nodes_created,
+            "edges_created": edges_created,
+            "entities": kg_data
+        }
+    except json.JSONDecodeError as e:
+        logger.error(f"KG build JSON parse error for article: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to parse LLM response: {str(e)}")
+    except Exception as e:
+        logger.error(f"KG build error for article: {e}")
+        raise HTTPException(status_code=500, detail=f"KG build failed: {str(e)}")
+
 # ─── Routes: AI Agent Chat ───────────────────────────────────────────────────
 
 @api_router.post("/agent/chat")
