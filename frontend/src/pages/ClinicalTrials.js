@@ -265,18 +265,18 @@ export default function ClinicalTrials() {
   const [bertResult, setBertResult] = useState(null);
   const [buildingKG, setBuildingKG] = useState(false);
   const [kgResult, setKgResult] = useState(null);
-  const [demoTrial, setDemoTrial] = useState(null);
+  const [storedTrials, setStoredTrials] = useState([]);
 
   useEffect(() => {
-    const loadDemo = async () => {
+    const loadStored = async () => {
       try {
-        const res = await axios.get(`${API}/trials/NCT04165317`);
-        setDemoTrial(res.data);
+        const res = await axios.get(`${API}/trials/stored/all`);
+        setStoredTrials(res.data.trials || []);
       } catch (e) {
-        console.error("Demo trial load error:", e);
+        console.error("Stored trials load error:", e);
       }
     };
-    loadDemo();
+    loadStored();
   }, []);
 
   const handleSearch = useCallback(async (e) => {
@@ -377,19 +377,38 @@ export default function ClinicalTrials() {
         </button>
       </form>
 
-      {demoTrial && (
-        <div className="clinical-card p-4 mb-6 cursor-pointer" onClick={() => { setSelectedTrial(demoTrial); setBertResult(null); }} data-testid="demo-trial-card">
-          <div className="flex items-center gap-3 mb-2">
+      {storedTrials.length > 0 && (
+        <div className="mb-6">
+          <div className="flex items-center gap-2 mb-3">
             <FlaskConical size={16} className="text-blue-600" />
-            <span className="mono-label text-blue-600">Featured Demo Trial</span>
+            <span className="heading-md text-base">Analyzed Trials ({storedTrials.length})</span>
           </div>
-          <h3 className="heading-md text-base mb-1">{demoTrial.title}</h3>
-          <div className="flex items-center gap-3 flex-wrap">
-            <span className="type-badge type-trial">{demoTrial.phase}</span>
-            <span className="type-badge type-disease">{demoTrial.indication_type}</span>
-            <span className="text-xs text-slate-500">{demoTrial.sponsor}</span>
-            <span className="text-xs text-slate-400 ml-auto">{demoTrial.nct_id}</span>
-            <ChevronRight size={14} className="text-slate-400" />
+          <div className="space-y-2">
+            {storedTrials.map((trial, i) => (
+              <div
+                key={trial.nct_id}
+                data-testid={`stored-trial-${trial.nct_id}`}
+                className="clinical-card p-4 cursor-pointer animate-fade-in-up"
+                style={{ animationDelay: `${i * 50}ms` }}
+                onClick={() => { openTrial(trial.nct_id); }}
+              >
+                <div className="flex items-start justify-between gap-4">
+                  <div className="flex-1">
+                    <span className="mono-label text-blue-600 text-xs">{trial.nct_id}</span>
+                    <h3 className="text-sm text-slate-700 font-medium mt-1 line-clamp-2">{trial.title}</h3>
+                    <div className="flex items-center gap-2 mt-2 flex-wrap">
+                      {trial.phase && <span className="type-badge type-trial">{trial.phase}</span>}
+                      <span className={`type-badge ${trial.status === "COMPLETED" ? "type-biomarker" : "type-drug"}`}>{trial.status}</span>
+                      <span className="text-xs text-slate-500">{trial.sponsor}</span>
+                      {trial.conditions?.slice(0, 2).map(c => (
+                        <span key={c} className="type-badge type-disease">{c}</span>
+                      ))}
+                    </div>
+                  </div>
+                  <ChevronRight size={16} className="text-slate-400 flex-shrink-0 mt-2" />
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       )}

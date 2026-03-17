@@ -244,6 +244,12 @@ def _fetch_trial_sync(nct_id):
     r.raise_for_status()
     return r.json()
 
+@api_router.get("/trials/stored/all")
+async def get_stored_trials():
+    """Get all trials stored in the database."""
+    trials = await db.trials.find({}, {"_id": 0, "eligibility_criteria": 0, "population": 0}).sort("created_at", -1).to_list(100)
+    return {"trials": trials}
+
 @api_router.get("/trials/search")
 async def search_trials(query: str = Query("biomarker"), page_size: int = Query(10)):
     try:
