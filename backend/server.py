@@ -442,7 +442,47 @@ async def get_transformers_status():
 # ─── Routes: Knowledge Graph ─────────────────────────────────────────────────
 
 @api_router.get("/knowledge-graph")
-async def get_knowledge_graph():
+async def get_knowledge_graph(trial_id: str = Query(None), pmid: str = Query(None)):
+    """Get knowledge graph. Optionally filter by a specific trial or article."""
+    if trial_id or pmid:
+        # Get all edges where the trial/article node is involved
+        # First find the node id for this trial/article
+        filter_q = {"label": trial_id, "type": "trial"} if trial_id else {"label": pmid, "type": "article"}
+        anchor = await db.knowledge_graph_nodes.find_one(filter_q, {"_id": 0})
+        if not anchor:
+            # Try matching by label containing the id
+            if trial_id:
+                anchor = await db.knowledge_graph_nodes.find_one(
+                    {"label": {"$regex": trial_id, "$options": "i"}, "type": "trial"}, {"_id": 0}
+                )
+            if not anchor:
+                return {"nodes": [], "edges": []}
+
+        anchor_id = anchor["id"]
+
+        # Find all edges connected to this anchor
+        connected_edges = await db.knowledge_graph_edges.find(
+            {"$or": [{"source": anchor_id}, {"target": anchor_id}]}, {"_id": 0}
+        ).to_list(5000)
+
+        # Collect all connected node ids
+        connected_ids = {anchor_id}
+        for e in connected_edges:
+            connected_ids.add(e["source"])
+            connected_ids.add(e["target"])
+
+        # Also find edges between connected nodes (2nd degree)
+        all_edges = await db.knowledge_graph_edges.find(
+            {"source": {"$in": list(connected_ids)}, "target": {"$in": list(connected_ids)}},
+            {"_id": 0}
+        ).to_list(5000)
+
+        nodes = await db.knowledge_graph_nodes.find(
+            {"id": {"$in": list(connected_ids)}}, {"_id": 0}
+        ).to_list(1000)
+
+        return {"nodes": nodes, "edges": all_edges}
+
     nodes = await db.knowledge_graph_nodes.find({}, {"_id": 0}).to_list(1000)
     edges = await db.knowledge_graph_edges.find({}, {"_id": 0}).to_list(5000)
     return {"nodes": nodes, "edges": edges}

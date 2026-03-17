@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import axios from "axios";
 import ForceGraph2D from "react-force-graph-2d";
-import { Loader2, ZoomIn, ZoomOut, Maximize2 } from "lucide-react";
+import { Loader2, ZoomIn, ZoomOut, Maximize2, Filter, X } from "lucide-react";
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
@@ -11,6 +11,9 @@ const NODE_COLORS = {
   disease: "#DC2626",
   trial: "#7C3AED",
   endpoint: "#059669",
+  mechanism: "#D97706",
+  drug_class: "#6366F1",
+  article: "#EC4899",
 };
 
 const NODE_SIZES = {
@@ -19,6 +22,9 @@ const NODE_SIZES = {
   disease: 9,
   trial: 10,
   endpoint: 6,
+  mechanism: 6,
+  drug_class: 7,
+  article: 8,
 };
 
 export default function KnowledgeGraph() {
@@ -26,36 +32,57 @@ export default function KnowledgeGraph() {
   const [loading, setLoading] = useState(true);
   const [selectedNode, setSelectedNode] = useState(null);
   const [dimensions, setDimensions] = useState({ width: 800, height: 600 });
+  const [trialFilter, setTrialFilter] = useState(null);
+  const [availableTrials, setAvailableTrials] = useState([]);
   const containerRef = useRef(null);
   const graphRef = useRef(null);
 
-  useEffect(() => {
-    const fetchGraph = async () => {
-      try {
-        const res = await axios.get(`${API}/knowledge-graph`);
-        const nodes = res.data.nodes.map(n => ({
-          id: n.id,
-          label: n.label,
-          type: n.type,
-          properties: n.properties,
-          color: NODE_COLORS[n.type] || "#94A3B8",
-          size: NODE_SIZES[n.type] || 6,
-        }));
-        const links = res.data.edges.map(e => ({
-          source: e.source,
-          target: e.target,
-          label: e.label,
-          type: e.type,
-        }));
-        setGraphData({ nodes, links });
-      } catch (e) {
-        console.error("Knowledge graph fetch error:", e);
-      } finally {
-        setLoading(false);
+  const fetchGraph = useCallback(async (filterId = null) => {
+    setLoading(true);
+    try {
+      const params = filterId ? { trial_id: filterId } : {};
+      const res = await axios.get(`${API}/knowledge-graph`, { params });
+      const nodes = res.data.nodes.map(n => ({
+        id: n.id,
+        label: n.label,
+        type: n.type,
+        properties: n.properties,
+        color: NODE_COLORS[n.type] || "#94A3B8",
+        size: NODE_SIZES[n.type] || 6,
+      }));
+      const links = res.data.edges.map(e => ({
+        source: e.source,
+        target: e.target,
+        label: e.label,
+        type: e.type,
+      }));
+      setGraphData({ nodes, links });
+      // Extract trial nodes for filter
+      if (!filterId) {
+        const trials = nodes.filter(n => n.type === "trial");
+        setAvailableTrials(trials);
       }
-    };
-    fetchGraph();
+    } catch (e) {
+      console.error("Knowledge graph fetch error:", e);
+    } finally {
+      setLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    fetchGraph();
+  }, [fetchGraph]);
+
+  const handleFilterTrial = (trialLabel) => {
+    if (trialFilter === trialLabel) {
+      setTrialFilter(null);
+      fetchGraph(null);
+    } else {
+      setTrialFilter(trialLabel);
+      fetchGraph(trialLabel);
+    }
+    setSelectedNode(null);
+  };
 
   useEffect(() => {
     const updateDimensions = () => {
@@ -142,7 +169,7 @@ export default function KnowledgeGraph() {
         <div>
           <h1 className="heading-lg text-2xl">Knowledge Graph</h1>
           <p className="text-xs text-slate-500 mt-1">
-            {graphData.nodes.length} nodes / {graphData.links.length} edges // Biomarker-Drug-Disease relationships
+            {graphData.nodes.length} nodes / {graphData.links.length} edges // {trialFilter ? `Filtered: ${trialFilter}` : "All Biomarker-Drug-Disease relationships"}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -152,14 +179,46 @@ export default function KnowledgeGraph() {
         </div>
       </div>
 
-      {/* Legend */}
-      <div className="px-6 py-2 flex items-center gap-5 border-b border-slate-200 flex-shrink-0 bg-white">
-        {Object.entries(NODE_COLORS).map(([type, color]) => (
-          <div key={type} className="flex items-center gap-1.5">
-            <div style={{ width: 10, height: 10, borderRadius: "50%", background: color }} />
-            <span className="text-xs text-slate-600 capitalize font-medium">{type}</span>
+      {/* Legend + Trial Filters */}
+      <div className="px-6 py-2 flex items-center gap-5 border-b border-slate-200 flex-shrink-0 bg-white flex-wrap">
+        <div className="flex items-center gap-4 flex-wrap">
+          {Object.entries(NODE_COLORS).map(([type, color]) => (
+            <div key={type} className="flex items-center gap-1.5">
+              <div style={{ width: 10, height: 10, borderRadius: "50%", background: color }} />
+              <span className="text-xs text-slate-600 capitalize font-medium">{type.replace("_", " ")}</span>
+            </div>
+          ))}
+        </div>
+        {availableTrials.length > 0 && (
+          <div className="flex items-center gap-2 ml-auto">
+            <Filter size={12} className="text-slate-400" />
+            <span className="text-xs text-slate-400 font-medium">Filter:</span>
+            {trialFilter && (
+              <button
+                data-testid="clear-trial-filter"
+                onClick={() => handleFilterTrial(trialFilter)}
+                className="flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-500 hover:bg-slate-200 transition-colors"
+              >
+                Show All <X size={10} />
+              </button>
+            )}
+            {availableTrials.map(t => (
+              <button
+                key={t.label}
+                data-testid={`filter-trial-${t.label}`}
+                onClick={() => handleFilterTrial(t.label)}
+                className="px-2.5 py-0.5 rounded-full text-xs font-semibold transition-all"
+                style={{
+                  background: trialFilter === t.label ? "#7C3AED" : "#F5F3FF",
+                  color: trialFilter === t.label ? "#FFF" : "#7C3AED",
+                  border: `1px solid ${trialFilter === t.label ? "#7C3AED" : "#DDD6FE"}`,
+                }}
+              >
+                {t.label}
+              </button>
+            ))}
           </div>
-        ))}
+        )}
       </div>
 
       <div ref={containerRef} className="flex-1 relative" style={{ background: "#F8FAFC" }}>
