@@ -1,3 +1,5 @@
+> **Status:** forward-looking proposal. It describes a target production architecture and roadmap; most of it is not implemented in this repository, and the cost/value figures are planning estimates, not measurements. See the root [README](../README.md) for what the code does today.
+
 # HELIX — Biomarker Intelligence Agent Framework
 ## Strategic & Technical Blueprint for Big Pharma Production Deployment
 

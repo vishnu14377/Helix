@@ -1,3 +1,5 @@
+> **Status:** original product requirements and iteration log from the initial build (March 2026). Kept for history; the root [README](../README.md) describes the current implementation.
+
 # Biomarker Intelligence Agent Framework - PRD
 
 ## Problem Statement
