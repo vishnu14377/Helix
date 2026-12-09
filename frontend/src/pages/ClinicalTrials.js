@@ -31,7 +31,7 @@ const EntityBadge = ({ entity }) => {
   return (
     <span style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "2px 8px", borderRadius: 9999, fontSize: 11, fontWeight: 600, background: c.bg, color: c.color, border: `1px solid ${c.border}` }}>
       {entity.text}
-      <span style={{ fontSize: 9, opacity: 0.7 }}>{(entity.attention_score * 100).toFixed(0)}%</span>
+      <span style={{ fontSize: 9, opacity: 0.7 }} title="Mean last-layer attention received by the term's tokens">{Number(entity.attention_score).toFixed(2)}</span>
     </span>
   );
 };
@@ -91,7 +91,7 @@ const BERTResultPanel = ({ result }) => {
                 <span style={{ color: "#94A3B8" }}>-</span>
                 <span style={{ color: "#1D4ED8", fontWeight: 600 }}>{pair.drug}</span>
                 <span className="ml-auto" style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 10, color: "#64748B" }}>
-                  score: {pair.relationship_score}
+                  cosine: {pair.relationship_score}
                 </span>
               </div>
             ))}
@@ -118,7 +118,7 @@ const BERTResultPanel = ({ result }) => {
             <span className="flex items-center gap-1"><Dna size={10} className="text-teal-500" /> Biomarker-driven</span>
           )}
           {result.trial_classification.has_companion_diagnostic && (
-            <span className="flex items-center gap-1"><Cpu size={10} className="text-violet-500" /> CDx Required</span>
+            <span className="flex items-center gap-1" title="Heuristic: cosine similarity to a companion-diagnostic prototype phrase above 0.75"><Cpu size={10} className="text-violet-500" /> Possible CDx (heuristic)</span>
           )}
         </div>
       )}

@@ -228,17 +228,17 @@ const RightPanel = ({ node, graphData, onClose }) => {
             {props.full_name ? ` · ${props.full_name}` : ""}
           </p>
 
-          {/* Confidence */}
+          {/* Degree: relationships of this node in the loaded graph (not a confidence measure) */}
           <div className="mb-4">
             <span
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-bold"
               style={{
-                background: "#ECFDF5",
-                color: "#059669",
-                border: "1px solid #A7F3D0",
+                background: "#F1F5F9",
+                color: "#334155",
+                border: "1px solid #E2E8F0",
               }}
             >
-              {props.confidence ? `${(props.confidence * 100).toFixed(0)}%` : totalRels > 5 ? "High" : totalRels > 2 ? "Medium" : "Low"} confidence
+              {totalRels} {totalRels === 1 ? "relationship" : "relationships"}
             </span>
           </div>
 

@@ -59,7 +59,7 @@ export default function Dashboard({ onNavigate }) {
       <div className="mb-8">
         <h1 className="heading-lg text-3xl md:text-4xl mb-2">HELIX Intelligence</h1>
         <p className="text-sm text-slate-500" style={{ fontFamily: "'Manrope', sans-serif" }}>
-          HELIX transformer pipelines // Real-time biomarker monitoring across {TRANSFORMERS.length} data sources
+          HELIX transformer pipelines // On-demand search and extraction: {TRANSFORMERS.filter(t => t.status === "active").length} of {TRANSFORMERS.length} data sources connected, the rest planned
         </p>
       </div>
 

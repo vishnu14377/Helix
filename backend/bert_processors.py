@@ -74,6 +74,135 @@ TESTING_TECH_TERMS = {
 }
 
 
+# Earlier sets win when a term appears in more than one dictionary.
+_TERM_SETS = [
+    (BIOMARKER_TERMS, "biomarker"),
+    (DRUG_TERMS, "drug"),
+    (DISEASE_TERMS, "disease"),
+    (CLINICAL_TERMS, "clinical_endpoint"),
+    (TESTING_TECH_TERMS, "testing_technology"),
+]
+
+# Score given to an entity none of whose occurrences fall inside the text window
+# the attention pass saw (the window is truncated; see process_article/process_trial).
+DEFAULT_ATTENTION_SCORE = 0.5
+
+# Heuristic cut-off on the cosine similarity between a trial embedding and the
+# "companion diagnostic" prototype phrase. It was chosen by hand, not calibrated
+# against labelled trials, so treat the resulting flag as a hint, not a finding.
+COMPANION_DIAGNOSTIC_SIMILARITY_THRESHOLD = 0.75
+
+
+def _normalize_term(term):
+    return " ".join(term.lower().split())
+
+
+def _build_term_index(term_sets):
+    """Map each normalized dictionary term to its entity type (first set wins)."""
+    index = {}
+    for terms, entity_type in term_sets:
+        for term in terms:
+            index.setdefault(_normalize_term(term), entity_type)
+    return index
+
+
+def _compile_term_pattern(terms):
+    """One case-insensitive, whole-word alternation over all terms.
+
+    Longer terms come first so that at any position the longest term wins
+    (``msi-h`` over ``msi``, ``non-small cell`` over ``small cell``). The
+    lookarounds stop a term from matching inside a longer word, so ``RET`` does
+    not match in ``interpret`` and ``MET`` does not match in ``metastatic``.
+    Whitespace inside multi-word terms matches any run of whitespace.
+
+    Case folding is ASCII-only (the ``(?a:...)`` group; all dictionary terms
+    are ASCII). Unicode folding would let letters such as the long s or the
+    dotted capital I match an ASCII letter, and ``str.lower()`` of such a match
+    is not a dictionary key. The lookarounds and ``(?u:\\s+)`` stay Unicode-aware.
+    """
+    alternatives = [
+        r"(?u:\s+)".join(re.escape(word) for word in term.split())
+        for term in sorted(terms, key=len, reverse=True)
+    ]
+    return re.compile(r"(?<!\w)(?a:" + "|".join(alternatives) + r")(?!\w)", re.IGNORECASE)
+
+
+_TERM_TO_TYPE = _build_term_index(_TERM_SETS)
+_TERM_PATTERN = _compile_term_pattern(_TERM_TO_TYPE)
+
+
+def find_term_occurrences(text):
+    """Return every dictionary match in ``text`` as ``(term, start, end)``.
+
+    ``term`` is the normalized dictionary key; ``start``/``end`` are character
+    offsets into ``text``. Matches are non-overlapping and in text order. A
+    match whose normalized form is not a dictionary key is skipped rather than
+    allowed to fail the lookup later.
+    """
+    occurrences = []
+    for match in _TERM_PATTERN.finditer(text):
+        term = _normalize_term(match.group(0))
+        if term in _TERM_TO_TYPE:
+            occurrences.append((term, match.start(), match.end()))
+    return occurrences
+
+
+def token_indices_for_span(offsets, start, end):
+    """Indices of tokens whose character span overlaps ``[start, end)``.
+
+    ``offsets`` is the fast tokenizer's ``offset_mapping`` for one sequence.
+    Special tokens ([CLS], [SEP], padding) have empty ``(0, 0)`` spans and are
+    never returned.
+    """
+    return [
+        i for i, (tok_start, tok_end) in enumerate(offsets)
+        if tok_end > tok_start and tok_start < end and tok_end > start
+    ]
+
+
+def span_attention(attention, offsets, start, end):
+    """Mean token attention over a character span, or None if no token covers it."""
+    indices = token_indices_for_span(offsets, start, end)
+    if not indices:
+        return None
+    return float(np.mean([attention[i] for i in indices]))
+
+
+def extract_entities(text, attention=None, offsets=None):
+    """Dictionary-based entity tagging with attention-based ranking.
+
+    Returns one entry per distinct term. Each entry lists every occurrence with
+    character offsets into ``text``. ``attention`` and ``offsets`` describe a
+    tokenized prefix of ``text`` (from ``_attention_with_offsets``); an entity's
+    ``attention_score`` is the mean attention over its occurrences inside that
+    prefix, or ``DEFAULT_ATTENTION_SCORE`` when none of them fall inside it.
+    """
+    grouped = {}
+    for term, start, end in find_term_occurrences(text):
+        if term not in grouped:
+            grouped[term] = {"text": text[start:end], "type": _TERM_TO_TYPE[term], "spans": []}
+        grouped[term]["spans"].append((start, end))
+
+    entities = []
+    for entry in grouped.values():
+        spans = entry["spans"]
+        scores = []
+        if attention is not None and offsets is not None:
+            scores = [s for s in (span_attention(attention, offsets, a, b) for a, b in spans) if s is not None]
+        attention_score = float(np.mean(scores)) if scores else DEFAULT_ATTENTION_SCORE
+        entities.append({
+            "text": entry["text"],
+            "type": entry["type"],
+            "attention_score": round(attention_score, 4),
+            "position": spans[0][0],
+            "count": len(spans),
+            "occurrences": [{"start": a, "end": b} for a, b in spans],
+        })
+
+    # Highest attention first; ties keep text order.
+    return sorted(entities, key=lambda e: (-e["attention_score"], e["position"]))
+
+
 def _mean_pool(hidden_states, attention_mask):
     """Mean pooling of token embeddings weighted by attention mask."""
     mask_expanded = attention_mask.unsqueeze(-1).expand(hidden_states.size()).float()
@@ -83,64 +212,30 @@ def _mean_pool(hidden_states, attention_mask):
 
 
 def _cosine_similarity(a, b):
-    """Compute cosine similarity between two vectors."""
+    """Cosine similarity between two vectors, in [-1, 1].
+
+    Used as an uncalibrated similarity score (not a probability or percentage).
+    """
     a_norm = a / (np.linalg.norm(a) + 1e-9)
     b_norm = b / (np.linalg.norm(b) + 1e-9)
     return float(np.dot(a_norm, b_norm))
 
 
-def _extract_entities_from_text(text, attention_weights, tokens, tokenizer):
-    """Extract named entities using attention weights + dictionary matching."""
-    text_lower = text.lower()
-    entities = []
-    seen = set()
+def _attention_with_offsets(tokenizer, model, text):
+    """Last-layer attention received per token, plus tokens and character offsets.
 
-    # Dictionary-based extraction with attention scoring
-    for term_set, entity_type in [
-        (BIOMARKER_TERMS, "biomarker"),
-        (DRUG_TERMS, "drug"),
-        (DISEASE_TERMS, "disease"),
-        (CLINICAL_TERMS, "clinical_endpoint"),
-        (TESTING_TECH_TERMS, "testing_technology"),
-    ]:
-        for term in term_set:
-            if term in text_lower and term not in seen:
-                # Find position in text
-                start_idx = text_lower.find(term)
-                # Get attention score for this region
-                char_to_token = []
-                current_char = 0
-                for t_idx, token in enumerate(tokens):
-                    clean_token = token.replace("##", "").replace("[CLS]", "").replace("[SEP]", "").replace("[PAD]", "")
-                    for _ in clean_token:
-                        char_to_token.append(t_idx)
-                        current_char += 1
-
-                # Compute attention score for matched region
-                attn_score = 0.5  # default
-                if attention_weights is not None and len(char_to_token) > 0:
-                    token_indices = set()
-                    for ci in range(max(0, start_idx), min(start_idx + len(term), len(char_to_token))):
-                        token_indices.add(char_to_token[ci])
-                    if token_indices:
-                        scores = [float(attention_weights[ti]) for ti in token_indices if ti < len(attention_weights)]
-                        if scores:
-                            attn_score = np.mean(scores)
-
-                # Find the original case version
-                original_term = text[start_idx:start_idx + len(term)] if start_idx >= 0 else term
-
-                entities.append({
-                    "text": original_term,
-                    "type": entity_type,
-                    "attention_score": round(attn_score, 4),
-                    "position": start_idx,
-                })
-                seen.add(term)
-
-    # Sort by attention score
-    entities.sort(key=lambda x: x["attention_score"], reverse=True)
-    return entities
+    Requires a fast tokenizer (``return_offsets_mapping``). The text is truncated
+    to 512 tokens; ``offsets`` say exactly which characters each token covers.
+    """
+    inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=512, return_offsets_mapping=True)
+    offsets = inputs.pop("offset_mapping")[0].tolist()
+    with torch.no_grad():
+        outputs = model(**inputs, output_attentions=True)
+    # Average over heads in the last layer, then sum the attention each token receives.
+    last_layer_attention = outputs.attentions[-1].mean(dim=1).squeeze(0)
+    token_importance = last_layer_attention.sum(dim=0).tolist()
+    tokens = tokenizer.convert_ids_to_tokens(inputs["input_ids"][0])
+    return token_importance, tokens, offsets
 
 
 class PubMedBERTProcessor:
@@ -181,14 +276,7 @@ class PubMedBERTProcessor:
         return _mean_pool(outputs.last_hidden_state, inputs["attention_mask"]).squeeze().numpy()
 
     def _get_attention_weights(self, text):
-        inputs = self.tokenizer(text, return_tensors="pt", truncation=True, max_length=512, padding=True)
-        with torch.no_grad():
-            outputs = self.model(**inputs, output_attentions=True)
-        # Average attention across all heads in last layer, then sum across positions
-        last_layer_attention = outputs.attentions[-1].mean(dim=1).squeeze()
-        token_importance = last_layer_attention.sum(dim=0)
-        tokens = self.tokenizer.convert_ids_to_tokens(inputs["input_ids"][0])
-        return token_importance, tokens
+        return _attention_with_offsets(self.tokenizer, self.model, text)
 
     def process_article(self, title, abstract):
         """Process a PubMed article through PubMedBERT."""
@@ -198,7 +286,7 @@ class PubMedBERTProcessor:
         # Get embedding for the article
         article_embedding = self._get_embedding(full_text)
 
-        # Biomarker relevance score
+        # Biomarker relevance score: cosine similarity to a fixed query phrase (uncalibrated)
         biomarker_query = "biomarker diagnostic predictive prognostic companion diagnostic precision medicine"
         biomarker_embedding = self._get_embedding(biomarker_query)
         relevance_score = _cosine_similarity(article_embedding, biomarker_embedding)
@@ -212,17 +300,16 @@ class PubMedBERTProcessor:
         # Primary category
         primary_category = max(classification, key=classification.get)
 
-        # Entity extraction with attention
-        attention_weights, tokens = self._get_attention_weights(full_text[:1000])
-        entities = _extract_entities_from_text(full_text, attention_weights, tokens, self.tokenizer)
+        # Entity extraction with attention (attention covers the first 1000 characters)
+        attention_weights, tokens, offsets = self._get_attention_weights(full_text[:1000])
+        entities = extract_entities(full_text, attention_weights, offsets)
 
         # Top attention tokens (non-entity important terms)
         top_tokens = []
-        if attention_weights is not None:
-            mean_attn = float(attention_weights.mean())
-            std_attn = float(attention_weights.std())
-            threshold = mean_attn + std_attn
-            for idx, (token, score) in enumerate(zip(tokens, attention_weights)):
+        if attention_weights:
+            attn = np.asarray(attention_weights, dtype=float)
+            threshold = float(attn.mean()) + float(attn.std())
+            for token, score in zip(tokens, attn):
                 clean = token.replace("##", "")
                 if float(score) > threshold and clean not in ["[CLS]", "[SEP]", "[PAD]", ".", ",", ";", ":"]:
                     top_tokens.append({"token": clean, "score": round(float(score), 4)})
@@ -286,13 +373,7 @@ class BioClinicalBERTProcessor:
         return _mean_pool(outputs.last_hidden_state, inputs["attention_mask"]).squeeze().numpy()
 
     def _get_attention_weights(self, text):
-        inputs = self.tokenizer(text, return_tensors="pt", truncation=True, max_length=512, padding=True)
-        with torch.no_grad():
-            outputs = self.model(**inputs, output_attentions=True)
-        last_layer_attention = outputs.attentions[-1].mean(dim=1).squeeze()
-        token_importance = last_layer_attention.sum(dim=0)
-        tokens = self.tokenizer.convert_ids_to_tokens(inputs["input_ids"][0])
-        return token_importance, tokens
+        return _attention_with_offsets(self.tokenizer, self.model, text)
 
     def process_trial(self, trial_data):
         """Process a clinical trial through BioClinicalBERT."""
@@ -319,19 +400,19 @@ class BioClinicalBERTProcessor:
         for rel_name, rel_emb in self._relationship_embeddings.items():
             relationship_scores[rel_name] = round(_cosine_similarity(trial_embedding, rel_emb), 4)
 
-        # Entity extraction
-        attention_weights, tokens = self._get_attention_weights(full_text[:1000])
-        entities = _extract_entities_from_text(full_text, attention_weights, tokens, self.tokenizer)
+        # Entity extraction (attention covers the first 1000 characters)
+        attention_weights, _, offsets = self._get_attention_weights(full_text[:1000])
+        entities = [{**e, "source": "trial_text"} for e in extract_entities(full_text, attention_weights, offsets)]
 
-        # Also process eligibility criteria for additional entities
+        # Also process eligibility criteria for additional entities. Occurrence
+        # offsets of these entities refer to the eligibility text.
         eligibility = trial_data.get("eligibility_criteria", "") or trial_data.get("population", "")
         if eligibility:
-            elig_attn, elig_tokens = self._get_attention_weights(eligibility[:500])
-            elig_entities = _extract_entities_from_text(eligibility, elig_attn, elig_tokens, self.tokenizer)
+            elig_attn, _, elig_offsets = self._get_attention_weights(eligibility[:500])
             seen_texts = {e["text"].lower() for e in entities}
-            for ee in elig_entities:
+            for ee in extract_entities(eligibility, elig_attn, elig_offsets):
                 if ee["text"].lower() not in seen_texts:
-                    entities.append(ee)
+                    entities.append({**ee, "source": "eligibility_criteria"})
                     seen_texts.add(ee["text"].lower())
 
         # Identify biomarker-drug pairs
@@ -368,26 +449,24 @@ class BioClinicalBERTProcessor:
         if any(t in lot_text for t in ["salvage", "refractory", "relapsed"]):
             line_of_therapy.append("Salvage/Refractory")
 
-        # Phase classification
-        phase_embedding = self._get_embedding(f"Phase {trial_data.get('phase', 'unknown')} clinical trial")
-
         return {
             "model": "BioClinical BERT",
             "model_id": self.MODEL_NAME,
             "entities": entities[:30],
             "entity_summary": {
-                "biomarkers": list(set(e["text"] for e in entities if e["type"] == "biomarker")),
-                "drugs": list(set(e["text"] for e in entities if e["type"] == "drug")),
-                "diseases": list(set(e["text"] for e in entities if e["type"] == "disease")),
-                "endpoints": list(set(e["text"] for e in entities if e["type"] == "clinical_endpoint")),
-                "technologies": list(set(e["text"] for e in entities if e["type"] == "testing_technology")),
+                "biomarkers": [e["text"] for e in entities if e["type"] == "biomarker"],
+                "drugs": [e["text"] for e in entities if e["type"] == "drug"],
+                "diseases": [e["text"] for e in entities if e["type"] == "disease"],
+                "endpoints": [e["text"] for e in entities if e["type"] == "clinical_endpoint"],
+                "technologies": [e["text"] for e in entities if e["type"] == "testing_technology"],
             },
             "biomarker_drug_relationships": biomarker_drug_pairs[:10],
             "relationship_type_scores": relationship_scores,
             "detected_line_of_therapy": line_of_therapy or ["Not determined"],
             "trial_classification": {
                 "is_biomarker_driven": any(e["type"] == "biomarker" for e in entities),
-                "has_companion_diagnostic": relationship_scores.get("companion_diagnostic", 0) > 0.75,
+                # Heuristic threshold, see COMPANION_DIAGNOSTIC_SIMILARITY_THRESHOLD.
+                "has_companion_diagnostic": relationship_scores.get("companion_diagnostic", 0) > COMPANION_DIAGNOSTIC_SIMILARITY_THRESHOLD,
                 "therapeutic_area": trial_data.get("indication_type", "Unknown"),
             },
         }

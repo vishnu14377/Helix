@@ -12,8 +12,8 @@ A full-stack prototype for precision-medicine research. It pulls clinical trials
 
 Tracking which biomarkers show up in which trials and papers usually means reading registry records and abstracts by hand. HELIX automates the first pass. A user searches ClinicalTrials.gov or PubMed from the UI, and the backend caches the fetched records in MongoDB. Each record can then go through two extraction paths:
 
-1. **Local transformer pipeline.** PubMedBERT (for articles) or Bio_ClinicalBERT (for trials) scores the text zero-shot against prototype phrases and tags entities from curated biomedical dictionaries, ranked by model attention.
-2. **LLM pipeline.** Claude Sonnet 4.5 writes a narrative biomarker analysis and returns entities and typed relationships as JSON. The backend merges that JSON into a knowledge graph.
+1. **Local transformer pipeline.** PubMedBERT (for articles) or Bio_ClinicalBERT (for trials) scores the text zero-shot against prototype phrases by cosine similarity and tags entities from curated biomedical dictionaries, ranked by model attention.
+2. **LLM pipeline.** Claude, called through the official Anthropic Python SDK, writes a narrative biomarker analysis and returns entities and typed relationships as JSON. The backend merges that JSON into a knowledge graph.
 
 The frontend draws the graph as a force-directed network that you can filter. It also has a chat agent for free-form biomarker questions.
 
@@ -22,14 +22,17 @@ The frontend draws the graph as a force-directed network that you can filter. It
 - **Clinical trial search and normalization.** Searches the ClinicalTrials.gov v2 API, then pulls each trial's full record into one flat document: arms, comparator, phases, primary and secondary outcomes, eligibility, enrollment and sponsor. If any condition matches an oncology keyword, the trial is flagged as Oncology.
 - **PubMed literature search.** Uses NCBI E-utilities (`esearch` + `efetch`) and parses the XML into title, structured abstract sections, up to five authors, journal, publication date and DOI. New articles are cached by PMID.
 - **PubMedBERT article processing.**
-  - Mean-pooled embeddings give a biomarker relevance score.
+  - A biomarker relevance score: the cosine similarity (between -1 and 1, uncalibrated) of the mean-pooled article embedding and a fixed biomarker query phrase. The UI shows it as a similarity score in one neutral colour, not as a percentage or a good/bad band.
   - A zero-shot classifier sorts articles into five categories (biomarker discovery, validation study, translational research, companion diagnostic, therapeutic response) by cosine similarity to prototype-phrase embeddings.
-  - Dictionary-based entity tagging covers biomarkers, drugs, diseases, clinical endpoints and testing technologies. Tags are ranked by last-layer attention, and the response also lists the top attention tokens.
+  - Dictionary-based entity tagging covers biomarkers, drugs, diseases, clinical endpoints and testing technologies. Matching is case-insensitive (ASCII case folding, so look-alike letters such as `ſ` do not count as `s`) and whole-word (so `RET` does not match inside `interpret`), the longest term wins where terms overlap (`MSI-H` over `MSI`), and every occurrence is returned with character offsets.
+  - Tags are ranked by last-layer attention. Character spans are mapped to tokens with the fast tokenizer's `offset_mapping`. The response also lists the top attention tokens.
 - **Bio_ClinicalBERT trial processing.**
-  - Tags entities in the trial text and the eligibility criteria.
+  - Tags entities in the trial text and the eligibility criteria. Each entity records which text it came from (`source`), since its occurrence offsets refer to that text.
   - Scores biomarker-drug pairs against a "predicts response" prototype, scores relationship types, and detects line of therapy with rules (first-line, maintenance, neoadjuvant, and so on).
+  - Sets `has_companion_diagnostic` when the trial's cosine similarity to a companion-diagnostic prototype phrase exceeds 0.75. That threshold is a hand-picked heuristic (`COMPANION_DIAGNOSTIC_SIMILARITY_THRESHOLD` in `bert_processors.py`), not a calibrated cut-off; the UI labels it "Possible CDx (heuristic)".
   - Copies the detected biomarkers and line of therapy back to the trial record when those fields are empty. If no line-of-therapy rule matches, the value written is `Not determined`. The raw detections are also stored on the trial as `bert_line_of_therapy` and, when at least one biomarker is found, `bert_biomarkers`.
 - **Model serving.** Each model loads once, on first use. Inference runs in a worker thread so it does not block the async API, and results are cached per PMID or NCT ID in `bert_results`.
+- **LLM access.** `llm_complete()` in `server.py` sends one single-turn request through `AsyncAnthropic` (`messages.create` on the beta endpoint, with server-side refusal fallback set to `default`) and returns the text blocks. The model defaults to `claude-sonnet-5-5` and can be changed with `ANTHROPIC_MODEL`. A refused request surfaces as an HTTP 500 with an explanatory message.
 - **LLM trial analysis.** Produces a narrative biomarker analysis of a trial (biomarkers, line of therapy, prior exposure, diagnostic feasibility) and stores it on the trial document.
 - **LLM knowledge-graph construction.** Works from a trial or an article:
   - The prompt asks for a fixed JSON schema of node types (drug, biomarker, disease, endpoint, mechanism, drug class, trial or article) and relation labels.
@@ -38,7 +41,7 @@ The frontend draws the graph as a force-directed network that you can filter. It
 - **Knowledge graph explorer.**
   - The graph is drawn on a canvas with `react-force-graph-2d`.
   - You can filter by node type and relationship label, focus on one type at a time, and narrow the graph to one trial's neighborhood (computed by the backend).
-  - Clicking a node opens a detail panel with its properties and grouped relationships. The panel has a "Copy to protocol" button that copies a text summary to the clipboard.
+  - Clicking a node opens a detail panel with its relationship count in the loaded graph, its properties and grouped relationships. The panel has a "Copy to protocol" button that copies a text summary to the clipboard.
   - The current view can be exported as a PNG.
 - **Biomarker chat agent.** A chat page with a domain system prompt and suggested starter questions.
 - **Dashboard.** Shows record counts per collection, recent trials, counts by therapeutic area, and a table of data sources and their models. Two sources are live; four are marked as planned placeholders.
@@ -57,14 +60,14 @@ flowchart LR
     subgraph backend["Backend: FastAPI (backend/server.py)"]
         routes["REST routes under /api"]
         bert["Transformer pipelines<br/>backend/bert_processors.py"]
-        llm["LLM client<br/>emergentintegrations LlmChat"]
+        llm["LLM client<br/>anthropic AsyncAnthropic"]
     end
 
     subgraph external["External services"]
         ctgov["ClinicalTrials.gov API v2"]
         pubmed["NCBI E-utilities (PubMed)"]
         hf["Hugging Face Hub<br/>model weights on first load"]
-        claude["Claude Sonnet 4.5"]
+        claude["Anthropic Messages API<br/>Claude model"]
     end
 
     mongo[("MongoDB<br/>trials, articles, bert_results,<br/>knowledge_graph_nodes, knowledge_graph_edges")]
@@ -86,7 +89,7 @@ flowchart LR
 | FastAPI service | REST API, external API clients, PubMed XML parsing, trial field extraction, LLM prompts, knowledge-graph upserts, demo seed | `backend/server.py` |
 | Transformer pipelines | Lazy-loaded PubMedBERT and Bio_ClinicalBERT; embeddings, attention-ranked entity tagging, zero-shot scoring, line-of-therapy rules | `backend/bert_processors.py` |
 | MongoDB | Cache for trials and articles, BERT results, knowledge-graph nodes and edges | collections listed in the diagram |
-| LLM | Trial analysis, JSON entity and relation extraction, chat | `get_llm_chat()` in `backend/server.py` |
+| LLM | Trial analysis, JSON entity and relation extraction, chat | `llm_complete()` and `parse_llm_json()` in `backend/server.py` |
 
 ### Transformer pipeline
 
@@ -100,8 +103,8 @@ flowchart TD
     pool["Mean-pooled last hidden state"]
     proto["Reference phrase embeddings<br/>category and relationship prototypes cached at load,<br/>relevance query and biomarker-drug pair texts embedded per call"]
     sim["Cosine similarity"]
-    attn["Last-layer attention on the first 1000 characters<br/>mean over heads, summed per token"]
-    dict["Curated term dictionaries matched on the full text<br/>biomarker, drug, disease, endpoint, assay"]
+    attn["Last-layer attention on the first 1000 characters<br/>mean over heads, summed per token,<br/>mapped to characters via tokenizer offsets"]
+    dict["Curated term dictionaries matched on the full text<br/>whole-word, case-insensitive, every occurrence"]
     ents["Typed entities ranked by attention"]
     out["Result JSON cached in bert_results"]
 
@@ -126,11 +129,11 @@ sequenceDiagram
     participant CT as ClinicalTrials.gov
     participant DB as MongoDB
     participant BERT as Bio_ClinicalBERT
-    participant LLM as Claude Sonnet 4.5
+    participant LLM as Claude API
 
-    U->>FE: Search trials (e.g. PD-L1 bladder)
+    U->>FE: Search trials, for example PD-L1 bladder
     FE->>API: GET /api/trials/search?query=...
-    API->>CT: GET /api/v2/studies (query.term)
+    API->>CT: GET /api/v2/studies with query.term
     CT-->>API: Studies JSON
     API-->>FE: Summarized results
     U->>FE: Open a trial
@@ -143,7 +146,7 @@ sequenceDiagram
     API-->>FE: Trial detail
     U->>FE: Run BioClinical BERT
     FE->>API: POST /api/trials/{nct_id}/process-bert
-    API->>BERT: Embeddings, attention, entity tagging (worker thread)
+    API->>BERT: Embeddings, attention, entity tagging in a worker thread
     API->>DB: Cache result, backfill biomarker and line of therapy
     API-->>FE: Entities and biomarker-drug scores
     U->>FE: Build knowledge graph
@@ -168,9 +171,10 @@ The literature flow works the same way: `GET /api/pubmed/search`, then `POST /ap
 | Graph visualization | react-force-graph-2d (canvas) |
 | Backend | FastAPI, Uvicorn, Pydantic 2, httpx, requests |
 | Database | MongoDB via Motor (async driver) |
-| ML / NLP | PyTorch (CPU build), Hugging Face Transformers, NumPy; `microsoft/BiomedNLP-PubMedBERT-base-uncased-abstract-fulltext`, `emilyalsentzer/Bio_ClinicalBERT` |
-| LLM | Claude Sonnet 4.5 (`claude-sonnet-4-5-20250929`) through the `emergentintegrations` `LlmChat` client |
+| ML / NLP | PyTorch (CPU wheels), Hugging Face Transformers, NumPy; `microsoft/BiomedNLP-PubMedBERT-base-uncased-abstract-fulltext`, `emilyalsentzer/Bio_ClinicalBERT` |
+| LLM | Claude through the official `anthropic` Python SDK; model set by `ANTHROPIC_MODEL` (default `claude-sonnet-5-5`) |
 | External data | ClinicalTrials.gov API v2, NCBI E-utilities |
+| Testing | pytest with FastAPI `TestClient`, mongomock-motor; Anthropic client and external HTTP calls are stubbed |
 | CI | GitHub Actions |
 
 ## Project structure
@@ -178,9 +182,10 @@ The literature flow works the same way: `GET /api/pubmed/search`, then `POST /ap
 ```text
 Helix/
 ├── backend/
-│   ├── server.py              FastAPI app: routes, MongoDB access, external API clients, LLM prompts, demo seed
-│   ├── bert_processors.py     PubMedBERT and Bio_ClinicalBERT pipelines
-│   ├── requirements.txt       Pinned Python environment (uses the CPU build of PyTorch)
+│   ├── server.py              FastAPI app: routes, MongoDB access, external API clients, LLM calls, demo seed
+│   ├── bert_processors.py     PubMedBERT and Bio_ClinicalBERT pipelines, entity tagger, token alignment
+│   ├── requirements.txt       Pinned runtime dependencies (packages the code imports, plus uvicorn)
+│   ├── requirements-dev.txt   Test and lint tooling (pytest, mongomock-motor, flake8)
 │   └── .env.example           Backend configuration template
 ├── frontend/
 │   ├── src/
@@ -189,48 +194,47 @@ Helix/
 │   │   ├── pages/             Dashboard, ClinicalTrials, Literature, KnowledgeGraph, AIAgent
 │   │   ├── hooks/, lib/       Toast hook and class-name utility
 │   │   └── App.css, index.css Design tokens and component styles
-│   ├── plugins/health-check/  Optional dev-server health endpoints (ENABLE_HEALTH_CHECK=true)
-│   ├── craco.config.js        CRA overrides: "@" import alias, React hooks lint rules, optional plugins
+│   ├── craco.config.js        CRA overrides: "@" import alias, React hooks lint rules
 │   ├── package.json
+│   ├── yarn.lock
 │   └── .env.example           Frontend configuration template
-├── backend_test.py            HTTP smoke-test script that runs against a live server
-├── tests/                     Python test package (no tests yet)
+├── tests/                     pytest suite: API routes, LLM helper, entity tagging and token alignment
+├── pytest.ini                 Test paths; puts backend/ on the import path
 ├── docs/
 │   ├── PRD.md                 Original requirements and iteration log
-│   └── strategic-blueprint.md Proposed production architecture and roadmap (not implemented)
-└── .github/workflows/ci.yml   Static backend checks and frontend production build
+│   └── production-design-notes.md  Gaps between the prototype and a deployable service (not implemented)
+└── .github/workflows/ci.yml   Backend lint and tests, frontend production build
 ```
 
 ## Getting started
 
 ### Prerequisites
 
-- Python 3.11 or newer. Several pinned packages, such as pandas 3.0, require it. CI uses 3.12.
+- Python 3.12 (the version CI and the local test run used).
 - Node.js and Yarn 1.x. `package.json` declares `yarn@1.22.22`. The frontend build was verified with Node.js 24, the same version CI uses.
 - A reachable MongoDB instance (local or hosted).
-- An API key for the `emergentintegrations` LLM client.
+- For the LLM features: an Anthropic API key in `ANTHROPIC_API_KEY`, or a profile created with `ant auth login`, which the SDK picks up when no key is set.
 - Network access to ClinicalTrials.gov, NCBI E-utilities and the Hugging Face Hub. The two BERT-base checkpoints download the first time each model is used.
 
 ### Backend
-
-> Not verified end to end in this environment. Running it needs MongoDB, an LLM key and the `emergentintegrations` package.
 
 ```bash
 cd backend
 python -m venv .venv && source .venv/bin/activate
 
-# The CPU-only PyTorch build (torch==2.10.0+cpu) is published on the PyTorch wheel index
-pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
+# Install the CPU-only PyTorch wheel first. On Linux this keeps pip from pulling
+# the CUDA build; the same command also works on macOS.
+pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
 
-cp .env.example .env   # then fill in MONGO_URL, DB_NAME, EMERGENT_LLM_KEY
+pip install -r requirements.txt   # add -r requirements-dev.txt to run the tests
+
+cp .env.example .env   # then fill in MONGO_URL, DB_NAME and ANTHROPIC_API_KEY
 
 # Run from backend/: server.py imports bert_processors as a top-level module and loads backend/.env
 uvicorn server:app --reload --port 8001
 ```
 
-The `+cpu` PyTorch wheels are published for Linux and Windows. On macOS you may need to change the pin to `torch==2.10.0`.
-
-`emergentintegrations==0.1.0` is not on the public PyPI index. It comes from the Emergent platform's package index, and `pip install -r requirements.txt` fails without access to it. To use another LLM provider, replace `get_llm_chat()` in `backend/server.py`.
+These commands, followed by `flake8` and `pytest`, were run in a fresh virtual environment on macOS (arm64); CI runs them on Linux. Starting the server against a real MongoDB instance and the Anthropic API was not part of that check.
 
 ### Frontend
 
@@ -238,18 +242,12 @@ The `+cpu` PyTorch wheels are published for Linux and Windows. On macOS you may 
 cd frontend
 cp .env.example .env   # the template sets REACT_APP_BACKEND_URL=http://localhost:8001; it must be set
 
-# Optional: drop the dev-server-only visual-edits plugin, which is fetched from a
-# non-registry URL. craco falls back with a warning. CI does the same.
-# This edits frontend/package.json locally; do not commit it
-# (restore with: git checkout frontend/package.json).
-npm pkg delete "devDependencies.@emergentbase/visual-edits"
-
-yarn install
+yarn install --frozen-lockfile
 yarn start             # development server (CRA default port 3000)
 yarn build             # production build into frontend/build
 ```
 
-`yarn install` and `CI=true yarn build` were verified locally (with the plugin removed). `yarn start` was not run here.
+`yarn install --frozen-lockfile` and `CI=true yarn build` were run from a clean checkout. `yarn start` was not.
 
 ## Configuration
 
@@ -259,15 +257,14 @@ Backend variables are read from `backend/.env`. Frontend variables are read from
 |---|---|---|---|
 | `MONGO_URL` | backend | Yes | MongoDB connection string. Startup fails if it is missing. |
 | `DB_NAME` | backend | Yes | MongoDB database name |
-| `EMERGENT_LLM_KEY` | backend | Yes, for LLM features | Key passed to `LlmChat` for trial analysis, knowledge-graph extraction and chat |
+| `ANTHROPIC_API_KEY` | backend | Yes, for LLM features (unless an `ant auth login` profile is present) | Read by the `anthropic` SDK for trial analysis, knowledge-graph extraction and chat |
+| `ANTHROPIC_MODEL` | backend | No | Claude model ID (defaults to `claude-sonnet-5-5`) |
 | `CORS_ORIGINS` | backend | No | Comma-separated allowed origins (defaults to `*`) |
-| `LLM_API_KEY` | backend | No | Read at startup but not used by any code path |
 | `REACT_APP_BACKEND_URL` | frontend | Yes | Backend base URL. The app appends `/api`. |
-| `ENABLE_HEALTH_CHECK` | frontend | No | `true` adds `/health*` endpoints to the dev server |
 
 ## API reference
 
-All routes are served under `/api`. FastAPI's interactive docs are at `/docs` on a running server.
+All routes are served under `/api`. FastAPI's interactive docs are at `/docs` on a running server. There is no authentication: every route, including the LLM-backed ones, is open to anyone who can reach the server.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -290,16 +287,21 @@ All routes are served under `/api`. FastAPI's interactive docs are at `/docs` on
 
 ## Testing
 
-- **CI** (`.github/workflows/ci.yml`) runs on pushes to `main` and on pull requests:
-  - Backend static checks: `python -m compileall` on all Python sources, plus `flake8 --select=E9,F63,F7,F82` (syntax errors and undefined names). The full backend dependency set (PyTorch, Transformers, and a package that is not on public PyPI) is not installed in CI.
-  - Frontend production build: `yarn install` followed by `yarn build` with `CI=true`, so lint warnings fail the build.
-- **`backend_test.py`** is a standalone HTTP smoke test, not a pytest suite. It runs against a live server and exercises the dashboard, data sources, trial search and seeded trial, PubMed search, knowledge graph, chat, model status, and both BERT endpoints. It calls live external APIs and the LLM, so it needs a fully configured backend. Its default `base_url` points at the original hosted preview environment. To test a local server, run:
+```bash
+pip install -r backend/requirements-dev.txt   # after the PyTorch step above
+python -m pytest                              # from the repository root
+```
 
-  ```bash
-  python -c "import backend_test as t; raise SystemExit(t.BiomarkerAPITester(base_url='http://localhost:8001').run_all_tests())"
-  ```
+The suite runs offline. MongoDB is replaced by mongomock-motor, the Anthropic client and `llm_complete()` by stubs, and ClinicalTrials.gov and NCBI calls by fakes or `httpx.MockTransport`. The transformer tests build a tiny randomly initialised BERT and an in-memory WordPiece vocabulary, so no weights are downloaded.
 
-- There are no offline unit tests yet. `tests/` is an empty package.
+- `tests/test_api.py`: routes through FastAPI's `TestClient`, covering the demo seed, data sources, trial search and detail caching, PubMed parsing and caching, LLM analysis, knowledge-graph merging and deduplication, BERT result backfill and caching, graph neighborhoods and chat.
+- `tests/test_llm.py`: the request `llm_complete()` sends, text-block joining, refusal handling and fenced-JSON parsing.
+- `tests/test_entity_extraction.py`: whole-word and case-insensitive matching (including non-ASCII look-alike letters), every-occurrence offsets, longest-match handling, offset-based token alignment, attention scoring, and both processors end to end on the tiny model.
+
+CI (`.github/workflows/ci.yml`) runs on pushes to `main` and on pull requests:
+
+- **Backend:** installs the CPU PyTorch wheel and `requirements-dev.txt` on Python 3.12, runs `flake8 --select=E9,F63,F7,F82` (syntax errors and undefined names) and `pytest`.
+- **Frontend:** `yarn install --frozen-lockfile`, then `yarn build` with `CI=true`, so lint warnings fail the build.
 
 ## Design decisions
 
@@ -312,27 +314,21 @@ All routes are served under `/api`. FastAPI's interactive docs are at `/docs` on
 ## Known limitations
 
 - **No authentication.** CORS defaults to `*`, and anyone who can reach the API can call the LLM-backed endpoints.
-- **On-demand ingestion only.** Records are fetched only when a user searches. There is no scheduler or background scanning, despite the "real-time monitoring" wording in parts of the UI copy. Four of the six data sources on the dashboard and sidebar are static placeholders.
-- **Approximate entity tagging.**
-  - Matching is case-insensitive substring search without word boundaries, so short terms such as `RET` or `MET` can match inside longer words.
-  - Only the first occurrence of each term is recorded.
-  - The character-to-token alignment used for attention scores ignores whitespace, so attention values for terms later in the text are approximate.
-  - Attention is computed only on the first 1000 characters of the text (the first 500 for trial eligibility criteria), while dictionary matching runs on the full text. Terms found beyond the aligned region get a fixed default score of 0.5.
-- **Uncalibrated scores.** Relevance and classification scores are raw cosine similarities between mean-pooled embeddings, shown in the UI as percentages. Embeddings from un-fine-tuned BERT tend to have uniformly high cosine similarity, so the scores are best read as relative rankings.
+- **On-demand ingestion only.** Records are fetched only when a user searches. There is no scheduler or background scanning. Four of the six data sources on the dashboard and sidebar are static placeholders.
+- **Dictionary-bound entity tagging.**
+  - Recall is limited to the curated term lists, and there is no synonym normalization.
+  - Whole-word matching removes substring hits, but short gene symbols that are also English words still match the word (for example "met" in "patients met the criteria").
+  - Attention is computed only on the first 1000 characters of the text (the first 500 for trial eligibility criteria), while dictionary matching runs on the full text. Entities with no occurrence inside that window get a fixed default score of 0.5.
+- **Uncalibrated scores.** Relevance, classification and relationship scores are raw cosine similarities between mean-pooled embeddings. Embeddings from un-fine-tuned BERT tend to have uniformly high cosine similarity, so the scores are best read as relative rankings. The 0.75 companion-diagnostic threshold is a heuristic.
 - **Fragile LLM graph extraction.** JSON parsing is best effort, and malformed output returns HTTP 500. Nodes are matched by exact label, so synonyms (for example `PD-L1` and `PDL1`) become separate nodes.
 - **Coarse therapeutic areas.** Fetched trials are classified only as Oncology or Other, so the Neuroscience, Rare Disease and Immunology counts stay at zero.
-- **Stateless chat.** Each request starts a new LLM session. The UI does not send `context`, and `sources` is always empty.
-- **Provider and dependency lock-in.**
-  - LLM access depends on the `emergentintegrations` package.
-  - `requirements.txt` is a full environment freeze that includes packages the code does not import.
-  - `frontend/package.json` lists unused dependencies (for example `react-router-dom` and `recharts`), and no lockfile is committed.
-- **Third-party analytics.** `frontend/public/index.html` loads a PostHog analytics snippet carried over from the project scaffold. Review or remove it before any deployment.
+- **Stateless chat.** Each request is a single-turn LLM call with no conversation history. The UI does not send `context`, and `sources` is always empty.
+- **Single LLM provider.** LLM features call the Anthropic API only; there is no provider abstraction or offline fallback.
 
 ### Roadmap
 
-None of the following is implemented. The backlog in [docs/PRD.md](docs/PRD.md) lists automated periodic scanning, export and reporting, and diagnostics and competitive-intelligence sources. [docs/strategic-blueprint.md](docs/strategic-blueprint.md) proposes a production architecture (authentication, scheduled pipelines, retrieval-augmented generation, a dedicated graph database). Near-term engineering gaps visible in the code:
+None of the following is implemented. The backlog in [docs/PRD.md](docs/PRD.md) lists automated periodic scanning, export and reporting, and diagnostics and competitive-intelligence sources. [docs/production-design-notes.md](docs/production-design-notes.md) lists the gaps between this prototype and a deployable service (authentication, scheduled ingestion, grounded LLM answers, provenance, calibration). Near-term engineering gaps visible in the code:
 
-- Offline unit tests for `parse_pubmed_xml`, `extract_trial_fields` and the entity tagger.
-- Word-boundary entity matching and synonym normalization.
+- Synonym normalization for entities and graph nodes.
+- An annotated evaluation set to measure tagging precision and recall.
 - Authentication.
-- A committed frontend lockfile.

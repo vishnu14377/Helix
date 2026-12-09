@@ -8,7 +8,7 @@ Build an AI agent that continuously hunts for biomarker intelligence across inte
 ## Architecture
 - **Frontend**: React + Tailwind CSS + Shadcn UI (dark theme "Neural Biolab")
 - **Backend**: FastAPI + MongoDB (Motor async driver)
-- **AI**: Claude Sonnet 4.5 via emergentintegrations library
+- **AI**: Claude Sonnet 4.5 through an LLM wrapper library (since replaced by the official Anthropic SDK; see the README)
 - **External APIs**: ClinicalTrials.gov v2, PubMed E-utilities
 
 ## User Personas
@@ -18,7 +18,7 @@ Build an AI agent that continuously hunts for biomarker intelligence across inte
 - Analytics teams in pharma/biotech
 
 ## Core Requirements
-- Real-time clinical trial search and biomarker field extraction
+- On-demand clinical trial search and biomarker field extraction
 - PubMed literature scanning
 - Interactive knowledge graph visualization
 - AI-powered biomarker analysis
@@ -86,21 +86,19 @@ Build an AI agent that continuously hunts for biomarker intelligence across inte
   - Diagnostic DB → SAP BERT (Mock)
   - Conferences → SEI BERT/BIO GPT (Mock)
   - News/Press Releases → DeBERTa-V3/LongFormer (Mock)
-- Test results: Backend 100% (22/22), Frontend 100%
 
 ## Iteration 3 Updates (March 9, 2026) - Real BERT Transformer Integration
 - Installed PyTorch CPU + HuggingFace Transformers on backend
 - **PubMed BERT** (microsoft/BiomedNLP-PubMedBERT-base-uncased-abstract-fulltext):
   - Processes PubMed articles for entity extraction (biomarkers, drugs, diseases, technologies)
-  - Computes biomarker relevance scores (91.2% for PD-L1 bladder cancer article)
+  - Computes a biomarker relevance score (cosine similarity to a query phrase)
   - Classifies articles: Biomarker Discovery, Validation Study, Translational Research, CDx, Therapeutic Response
   - Uses attention weights + biomedical dictionary for NER
 - **BioClinical BERT** (emilyalsentzer/Bio_ClinicalBERT):
-  - Processes clinical trials for biomarker-drug relationship extraction with confidence scores
+  - Processes clinical trials for biomarker-drug relationship scoring (cosine similarity, uncalibrated)
   - Extracts clinical entities from trial descriptions + eligibility criteria
   - Detects line of therapy (First-line, Maintenance, Neoadjuvant, etc.)
-  - Identifies biomarker-driven trials and CDx requirements
-- Both models lazy-loaded (first call ~5s, subsequent ~2s)
+  - Flags biomarker-driven trials and a possible companion-diagnostic signal (heuristic threshold)
+- Both models lazy-loaded on first use
 - Results cached in MongoDB bert_results collection
 - Frontend: "PubMed BERT" and "BioClinical BERT" buttons on article/trial detail views
-- Test results: Backend 100% (41/41), Frontend 100%

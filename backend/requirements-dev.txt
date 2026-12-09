@@ -1,0 +1,6 @@
+# Test and lint tooling. Tests mock MongoDB, the LLM and external HTTP calls.
+-r requirements.txt
+flake8==7.3.0
+mongomock==4.3.0
+mongomock-motor==0.0.36
+pytest==9.0.2

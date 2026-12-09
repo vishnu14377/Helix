@@ -17,14 +17,14 @@ const BERTArticleResult = ({ result }) => {
       {/* Relevance & Classification */}
       <div className="flex items-center gap-3 mb-2 flex-wrap">
         <div className="flex items-center gap-1.5">
-          <span className="mono-label">Relevance</span>
+          <span className="mono-label" title="Cosine similarity between the article embedding and a biomarker query phrase (-1 to 1, uncalibrated; compare articles with each other, not against a fixed cut-off)">Relevance (cosine)</span>
+          {/* One neutral colour: the score is uncalibrated, so no good/bad bands. */}
           <span style={{
             display: "inline-flex", padding: "1px 6px", borderRadius: 4, fontSize: 11,
             fontFamily: "'JetBrains Mono', monospace", fontWeight: 700,
-            background: result.relevance_score > 0.75 ? "#ECFDF5" : result.relevance_score > 0.6 ? "#FFF7ED" : "#FEF2F2",
-            color: result.relevance_score > 0.75 ? "#059669" : result.relevance_score > 0.6 ? "#D97706" : "#DC2626",
+            background: "#F1F5F9", color: "#334155",
           }}>
-            {(result.relevance_score * 100).toFixed(1)}%
+            {result.relevance_score.toFixed(3)}
           </span>
         </div>
         <div className="flex items-center gap-1.5">
@@ -78,9 +78,9 @@ const BERTArticleResult = ({ result }) => {
             <div key={key} className="flex items-center gap-2">
               <span className="text-xs text-slate-400" style={{ fontSize: 9, minWidth: 100 }}>{key.replace(/_/g, " ")}</span>
               <div style={{ flex: 1, height: 3, background: "#F1F5F9", borderRadius: 2 }}>
-                <div style={{ height: 3, background: "#1D4ED8", borderRadius: 2, width: `${score * 100}%`, opacity: 0.6 }} />
+                <div style={{ height: 3, background: "#1D4ED8", borderRadius: 2, width: `${Math.min(Math.max(score, 0), 1) * 100}%`, opacity: 0.6 }} />
               </div>
-              <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 9, color: "#94A3B8" }}>{(score * 100).toFixed(0)}%</span>
+              <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 9, color: "#94A3B8" }} title="Cosine similarity to the category prototype phrase">{score.toFixed(2)}</span>
             </div>
           ))}
         </div>

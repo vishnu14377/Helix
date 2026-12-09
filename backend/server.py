@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 import xml.etree.ElementTree as ET
 import asyncio
 import requests as sync_requests
-from emergentintegrations.llm.chat import LlmChat, UserMessage
+from anthropic import AsyncAnthropic
 from bert_processors import get_pubmed_bert, get_bioclinical_bert
 
 ROOT_DIR = Path(__file__).parent
@@ -27,8 +27,10 @@ db = mongo_client[os.environ['DB_NAME']]
 app = FastAPI()
 api_router = APIRouter(prefix="/api")
 
-EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY', '')
-LLM_API_KEY = os.environ.get('LLM_API_KEY', '')
+# The Anthropic SDK reads ANTHROPIC_API_KEY (or an `ant auth login` profile) itself.
+# The default model is overridable because model IDs are retired over time.
+ANTHROPIC_MODEL = os.environ.get('ANTHROPIC_MODEL', 'claude-sonnet-5-5')
+LLM_MAX_TOKENS = 16000
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -184,16 +186,53 @@ def parse_pubmed_xml(xml_text):
         logger.error(f"PubMed XML parse error: {e}")
     return articles
 
-# ─── Helper: LLM Chat ────────────────────────────────────────────────────────
+# ─── Helper: LLM (Anthropic Messages API) ───────────────────────────────────
 
-def get_llm_chat(system_message, session_id=None):
-    chat = LlmChat(
-        api_key=EMERGENT_LLM_KEY,
-        session_id=session_id or str(uuid.uuid4()),
-        system_message=system_message
+class LLMRefusalError(RuntimeError):
+    """Raised when the model declines a request (stop_reason == "refusal")."""
+
+
+_llm_client = None
+
+
+def get_llm_client():
+    """Create the async Anthropic client on first use so imports need no credentials."""
+    global _llm_client
+    if _llm_client is None:
+        _llm_client = AsyncAnthropic()
+    return _llm_client
+
+
+async def llm_complete(system_prompt: str, user_text: str) -> str:
+    """Send one single-turn request and return the concatenated text blocks.
+
+    Server-side refusal fallback is enabled ("default" routing); on a model
+    without fallback support the request simply runs on the requested model.
+    """
+    response = await get_llm_client().beta.messages.create(
+        model=ANTHROPIC_MODEL,
+        max_tokens=LLM_MAX_TOKENS,
+        system=system_prompt,
+        messages=[{"role": "user", "content": user_text}],
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",
     )
-    chat.with_model("anthropic", "claude-sonnet-4-5-20250929")
-    return chat
+    if response.stop_reason == "refusal":
+        raise LLMRefusalError("The model declined this request")
+    return "".join(block.text for block in response.content if block.type == "text")
+
+
+def parse_llm_json(text: str):
+    """Parse a JSON reply, tolerating a surrounding Markdown code fence."""
+    clean = text.strip()
+    if clean.startswith("```"):
+        clean = clean.split("\n", 1)[1] if "\n" in clean else clean[3:]
+        if clean.endswith("```"):
+            clean = clean[:-3]
+        clean = clean.strip()
+        if clean.startswith("json"):
+            clean = clean[4:].strip()
+    return json.loads(clean)
 
 # ─── Routes: Dashboard ───────────────────────────────────────────────────────
 
@@ -301,13 +340,12 @@ async def analyze_trial(nct_id: str):
         raise HTTPException(status_code=404, detail="Trial not found. Fetch it first.")
 
     try:
-        chat = get_llm_chat(
-            "You are a clinical trial biomarker analyst. Analyze the provided clinical trial and extract structured biomarker intelligence including: biomarkers used/measured, line of therapy, prior exposure requirements, key biomarker-drug relationships, diagnostic feasibility. Be concise and structured."
-        )
         safe_trial = {k: v for k, v in trial.items() if k not in ["_id", "eligibility_criteria"]}
         trial_text = json.dumps(safe_trial, indent=2, default=str)
-        user_message = UserMessage(text=f"Analyze this clinical trial for biomarker intelligence:\n\n{trial_text}")
-        response = await chat.send_message(user_message)
+        response = await llm_complete(
+            "You are a clinical trial biomarker analyst. Analyze the provided clinical trial and extract structured biomarker intelligence including: biomarkers used/measured, line of therapy, prior exposure requirements, key biomarker-drug relationships, diagnostic feasibility. Be concise and structured.",
+            f"Analyze this clinical trial for biomarker intelligence:\n\n{trial_text}",
+        )
 
         # Update trial with AI fields
         update_fields = {"ai_analysis": response, "analyzed_at": datetime.now(timezone.utc).isoformat()}
@@ -563,7 +601,7 @@ async def build_trial_kg(nct_id: str):
         raise HTTPException(status_code=404, detail="Trial not found. Fetch it first.")
 
     try:
-        chat = get_llm_chat(
+        system_prompt = (
             """You are a biomedical knowledge graph entity extractor. Given a clinical trial, extract ALL entities and relationships.
 Return ONLY valid JSON with this exact structure (no markdown, no explanation):
 {
@@ -578,20 +616,13 @@ Extract: all drugs (experimental+comparator), biomarkers (PD-L1, BCMA, CD38, MRD
         )
         safe_trial = {k: v for k, v in trial.items() if k not in ["_id", "eligibility_criteria", "population"]}
         trial_text = json.dumps(safe_trial, indent=2, default=str)
-        user_message = UserMessage(text=f"Extract knowledge graph entities from this clinical trial:\n\n{trial_text}")
-        response = await chat.send_message(user_message)
+        response = await llm_complete(
+            system_prompt,
+            f"Extract knowledge graph entities from this clinical trial:\n\n{trial_text}",
+        )
 
         # Parse LLM response - handle markdown code blocks
-        clean = response.strip()
-        if clean.startswith("```"):
-            clean = clean.split("\n", 1)[1] if "\n" in clean else clean[3:]
-            if clean.endswith("```"):
-                clean = clean[:-3]
-            clean = clean.strip()
-            if clean.startswith("json"):
-                clean = clean[4:].strip()
-
-        kg_data = json.loads(clean)
+        kg_data = parse_llm_json(response)
 
         nodes_created = 0
         edges_created = 0
@@ -643,7 +674,7 @@ async def build_pubmed_kg(pmid: str):
         raise HTTPException(status_code=404, detail="Article not found. Search PubMed first.")
 
     try:
-        chat = get_llm_chat(
+        system_prompt = (
             """You are a biomedical knowledge graph entity extractor. Given a PubMed article title and abstract, extract ALL biomedical entities and relationships.
 Return ONLY valid JSON with this exact structure (no markdown, no explanation):
 {
@@ -657,19 +688,12 @@ Return ONLY valid JSON with this exact structure (no markdown, no explanation):
 Extract: drugs, biomarkers, diseases, endpoints, mechanisms. Include the article itself as an "article" node. Be thorough."""
         )
         text = f"Title: {article.get('title', '')}\n\nAbstract: {article.get('abstract', '')}\n\nJournal: {article.get('journal', '')}"
-        user_message = UserMessage(text=f"Extract knowledge graph entities from this article:\n\n{text}")
-        response = await chat.send_message(user_message)
+        response = await llm_complete(
+            system_prompt,
+            f"Extract knowledge graph entities from this article:\n\n{text}",
+        )
 
-        clean = response.strip()
-        if clean.startswith("```"):
-            clean = clean.split("\n", 1)[1] if "\n" in clean else clean[3:]
-            if clean.endswith("```"):
-                clean = clean[:-3]
-            clean = clean.strip()
-            if clean.startswith("json"):
-                clean = clean[4:].strip()
-
-        kg_data = json.loads(clean)
+        kg_data = parse_llm_json(response)
 
         nodes_created = 0
         edges_created = 0
@@ -714,7 +738,7 @@ Extract: drugs, biomarkers, diseases, endpoints, mechanisms. Include the article
 @api_router.post("/agent/chat")
 async def agent_chat(msg: ChatMessage):
     try:
-        chat = get_llm_chat(
+        system_prompt = (
             """You are a Biomarker Intelligence Agent for precision medicine strategy. You specialize in:
 - Oncology, Neuroscience, Rare Disease, and Immunology biomarkers
 - Drug-biomarker relationships and companion diagnostics
@@ -725,8 +749,7 @@ async def agent_chat(msg: ChatMessage):
 Provide evidence-based, concise analysis. Reference specific biomarkers, drugs, and trials when relevant. Format responses with clear sections and bullet points."""
         )
         context_prefix = f"Context: {msg.context}\n\n" if msg.context else ""
-        user_message = UserMessage(text=f"{context_prefix}{msg.message}")
-        response = await chat.send_message(user_message)
+        response = await llm_complete(system_prompt, f"{context_prefix}{msg.message}")
         return {"response": response, "sources": []}
     except Exception as e:
         logger.error(f"AI chat error: {e}")
